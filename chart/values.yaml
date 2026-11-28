@@ -6,7 +6,7 @@ replicaCount: 1
 
 image:
   repository: ghcr.io/your-org/giskard-wb-api
-  pullPolicy: IfNotPresent
+  pullPolicy: Always
   # Defaults to the chart appVersion.
   tag: ""
 
@@ -19,7 +19,7 @@ containerPort: 8080
 
 # -----------------------------------------------------------------------------
 # Server configuration, rendered into a ConfigMap as config.yaml and mounted at
-# /etc/giskard-wb-api/config.yaml. Same layout as config.example.yaml in the
+# /etc/giskard-wb-api/config.yaml. Same layout as config.yaml.example in the
 # repository; unknown keys make the server refuse to start.
 # server.host, server.port, server.database_path, secrets_dir and (unless set
 # here) skypilot.api_server_endpoint are set by the chart.
@@ -39,9 +39,6 @@ config:
     algorithms: [RS256, PS256, ES256]
     clock_tolerance_seconds: 30
     # required_scope: giskard:runs
-    # admin_scope: giskard:admin
-    admin_role: giskard-admin
-    roles_claim: realm_access.roles
     require_at_jwt_type: false
 
   minio:
@@ -50,7 +47,18 @@ config:
     # job_endpoint: https://minio.example.com      # must be reachable from Lambda.ai
     region: us-east-1
     force_path_style: true
+    # job_max_mbps: 500      # cap on training-job transfers with this store (Mbit/s)
 
+  # More S3-compatible stores by name, with the same keys as minio (no credentials
+  # here: use secrets stores.<name>.access_key etc.). With only named stores, leave
+  # minio.endpoint empty.
+  stores: {}
+    # r2:
+    #   endpoint: https://<account-id>.r2.cloudflarestorage.com
+    #   region: auto
+
+  # Locations are [store:]bucket[/prefix]; without a store they mean the default
+  # store (default_store, else the only store, else minio).
   storage:
     allowed_trainer_locations: []   # required, e.g. [giskard-artifacts/wheels]
     allowed_dataset_locations: []   # required, e.g. [giskard-datasets]
@@ -59,10 +67,13 @@ config:
     presign_ttl_seconds: 900
 
   runs:
-    gpus:
-      H100: [1, 2, 4, 8]
-      A100-80GB: [1, 2, 4, 8]
-      A10: [1]
+    # Required: GPU type -> allowed counts, or {counts, label}. No defaults here:
+    # Helm cannot merge a table over a list (or the reverse), so whatever you set
+    # replaces this wholesale. e.g.
+    #   gpus:
+    #     H100: {counts: [1, 2, 4, 8], label: NVIDIA H100 80 GB}
+    #     A10: [1]
+    gpus: {}
     max_runtime_minutes: 1440
     stop_grace_seconds: 600
     status_poll_interval_seconds: 30
@@ -75,6 +86,13 @@ config:
     infra: lambda
     # region: us-east-1
     disk_size_gb: 256
+    # Trainer environment. The trainer's context caches are keyed partly on its software
+    # environment, so a PyTorch build picked from each node's NVIDIA driver can turn a cache hit
+    # into an hour-long rebuild. Pin it here (applies to every run):
+    #   trainer_requirements: extra pip requirements installed with the wheel, e.g. ["torch==2.13.0"]
+    #   torch_backend: uv --torch-backend: auto (from the driver), or a fixed index such as cu129
+    # trainer_requirements: []
+    # torch_backend: auto
     job_name_prefix: giskard
     request_timeout_seconds: 120
     threads: 8
@@ -83,8 +101,11 @@ config:
 # -----------------------------------------------------------------------------
 # Credentials, mounted as files at /etc/giskard-wb-api/secrets (the server's
 # secrets_dir). Each Secret key is the config key it sets:
-#   minio.access_key, minio.secret_key            required
+#   minio.access_key, minio.secret_key            required when config.minio is used
 #   minio.job_access_key, minio.job_secret_key    optional (default: the server's key)
+#   stores.<name>.access_key, .secret_key         for each store in config.stores
+#   stores.<name>.job_access_key, .job_secret_key optional
+#                                                 (or a Secret per store: secrets.stores)
 #   skypilot.service_account_token                only when the SkyPilot API server
 #                                                 enforces authentication (see skypilot.auth)
 # Either reference an existing Secret (recommended; e.g. managed by
@@ -92,6 +113,21 @@ config:
 # -----------------------------------------------------------------------------
 secrets:
   existingSecret: ""
+  # With existingSecret: the name of the key in that Secret holding each
+  # credential, by the config key it sets. Only the keys listed here are mounted;
+  # minio.access_key and minio.secret_key are required when config.minio is used,
+  # and named stores use stores.<name>.access_key etc. For example, for a
+  # Secret with keys accesskey/secretkey:
+  #   keys:
+  #     minio.access_key: accesskey
+  #     minio.secret_key: secretkey
+  keys:
+    minio.access_key: minio.access_key
+    minio.secret_key: minio.secret_key
+    # minio.job_access_key: minio.job_access_key
+    # minio.job_secret_key: minio.job_secret_key
+    # skypilot.service_account_token: skypilot.service_account_token
+  # Otherwise the chart creates the Secret from `values`, keyed by config key.
   create: true
   values: {}
     # minio.access_key: ""
@@ -99,6 +135,18 @@ secrets:
     # minio.job_access_key: ""
     # minio.job_secret_key: ""
     # skypilot.service_account_token: ""
+  # One existing Secret per store, mounted alongside the Secret above (so a
+  # Secret shared with other systems need not be changed). Keyed by store name
+  # (minio or a name in config.stores); keys maps each credential to its key in
+  # that Secret, default access_key/secret_key (add job_access_key /
+  # job_secret_key to give jobs their own key). bin/create_secret.py store <name>
+  # creates such a Secret. A credential must not also be set in the main Secret.
+  stores: {}
+    # r2:
+    #   existingSecret: r2-credentials
+    # minio:
+    #   existingSecret: minio-creds
+    #   keys: {access_key: accesskey, secret_key: secretkey}
 
 # SQLite database volume (mounted at /data).
 persistence:
@@ -155,8 +203,9 @@ ingress:
         - path: /
           pathType: Prefix
   # When empty and certManager is enabled, one TLS entry covering all hosts is
-  # generated with secretName <fullname>-tls.
-  tls: []
+  # generated with secretName <fullname>-tls. (Named tlsSecrets, not tls, because
+  # the SkyPilot subchart's ingress.tls is a table and Helm warns about the clash.)
+  tlsSecrets: []
     # - secretName: giskard-wb-api-tls
     #   hosts:
     #     - giskard-api.example.com

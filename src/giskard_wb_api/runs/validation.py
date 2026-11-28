@@ -17,13 +17,23 @@ import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictInt, StrictStr, ValidationInfo, model_validator
 
 DEFAULT_ENTRYPOINT = 'giskard_trainer'
+# Most configs one run may layer (passed to the trainer as repeated --config, in order).
+MAX_CONFIGS = 8
+# Most supporting files (assets) one run may place next to its configs.
+MAX_ASSETS = 16
+# An asset keeps its key's base name on the GPU node, so it must be a plain file name, and must
+# not look like a config file there (<n>-<name>).
+_ASSET_NAME_RE = re.compile(r'^(?!\d+-)(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$')
 
+_STORE_RE = re.compile(r'^[a-z][a-z0-9_]{0,31}$')
 _BUCKET_RE = re.compile(r'^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
 # No leading '/', no '.' or '..' segments, no '//' and no control characters.
 _KEY_RE = re.compile(r'^(?!/)(?!.*//)(?!(?:.*/)?\.{1,2}(?:/|$))[^\x00-\x1f\x7f\\]+$', re.DOTALL)
 _WHEEL_RE = re.compile(r'(^|/)[A-Za-z0-9_.+!-]+\.whl$')
 _MODULE_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$')
 _CONTROL_RE = re.compile(r'[\x00-\x1f\x7f]')
+_CONTROL_FREE_RE = re.compile(r'^[^\x00-\x1f\x7f]+$')
+_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 
 
 def _matches(pattern: re.Pattern[str], message: str) -> AfterValidator:
@@ -68,6 +78,15 @@ Bucket = Annotated[StrictStr, _matches(_BUCKET_RE, 'invalid bucket name')]
 ObjectKey = Annotated[StrictStr, Field(min_length=1, max_length=1024), AfterValidator(_object_key)]
 Prefix = Annotated[StrictStr, Field(max_length=1024), AfterValidator(_prefix)]
 Name = Annotated[StrictStr, AfterValidator(_name)]
+# Optional on every object reference: which configured store holds the bucket. When
+# omitted, the server picks the one store whose approved locations match.
+def _store(value: str | None) -> str | None:
+    if value is not None and not _STORE_RE.search(value):
+        raise ValueError('invalid store name')
+    return value
+
+
+Store = Annotated[StrictStr | None, AfterValidator(_store), Field(exclude_if=lambda v: v is None)]
 
 
 class _Strict(BaseModel):
@@ -75,11 +94,13 @@ class _Strict(BaseModel):
 
 
 class ObjectRef(_Strict):
+    store: Store = None
     bucket: Bucket
     key: ObjectKey
 
 
 class Trainer(_Strict):
+    store: Store = None
     bucket: Bucket
     key: Annotated[ObjectKey, AfterValidator(_wheel)]
     entrypoint: Annotated[
@@ -88,11 +109,13 @@ class Trainer(_Strict):
 
 
 class DatasetPrefix(_Strict):
+    store: Store = None
     bucket: Bucket
     prefix: Prefix
 
 
 class DatasetObject(_Strict):
+    store: Store = None
     bucket: Bucket
     key: ObjectKey
 
@@ -135,18 +158,79 @@ class ObjectConfig(_Strict):
     object: ObjectRef
 
 
+class SavedConfigRef(_Strict):
+    """A config saved through /api/configs, locked when the run starts."""
+
+    configId: Annotated[StrictStr, _matches(_UUID_RE, 'configId must be a config ID')]
+
+
+ConfigEntry = JsonConfig | YamlConfig | ObjectConfig | SavedConfigRef
+# One config, or several applied in order (base first, overrides last).
+Configs = ConfigEntry | Annotated[list[ConfigEntry], Field(min_length=1, max_length=MAX_CONFIGS)]
+
+
+def _inline_bytes(entry: ConfigEntry) -> int:
+    if isinstance(entry, JsonConfig):
+        return len(json.dumps(entry.value, separators=(',', ':'), ensure_ascii=False).encode())
+    if isinstance(entry, YamlConfig):
+        return len(entry.value)
+    return 0
+
+
+def _check_total_config_size(configs: Configs | None, info: ValidationInfo) -> None:
+    """The inline size limit applies to all of a run's inline configs together."""
+    if isinstance(configs, list):
+        limit = _max_config_bytes(info)
+        if sum(_inline_bytes(c) for c in configs) > limit:
+            raise ValueError(f'inline configs together exceed {limit} bytes')
+
+
+def asset_name(key: str) -> str:
+    """The file name an asset gets on the GPU node: the key's base name."""
+    return key.rsplit('/', 1)[-1]
+
+
+def _assets(refs: list[ObjectRef]) -> list[ObjectRef]:
+    names = [asset_name(r.key) for r in refs]
+    for name in names:
+        if not _ASSET_NAME_RE.search(name):
+            raise ValueError(
+                f'asset file name {name!r} must be letters, digits, ".", "_" and "-" only, '
+                'and must not start with "<digits>-"'
+            )
+    if dupes := sorted({n for n in names if names.count(n) > 1}):
+        raise ValueError(f'asset file names must be unique: {", ".join(dupes)}')
+    return refs
+
+
+# Supporting files the configs refer to (e.g. a regime map), placed next to the configs.
+Assets = Annotated[list[ObjectRef], Field(max_length=MAX_ASSETS), AfterValidator(_assets)]
+
+
 class Compute(_Strict):
     gpuType: Annotated[StrictStr, Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9-]+$')]
     gpuCount: Annotated[StrictInt, Field(ge=1, le=64)]
     maxRuntimeMinutes: Annotated[StrictInt | None, Field(ge=1, exclude_if=lambda v: v is None)] = None
 
 
+# A results location `id` from GET /api/options (`store:bucket/prefix`).
+Destination = Annotated[StrictStr, Field(min_length=1, max_length=1100), _matches(_CONTROL_FREE_RE, 'invalid destination')]
+
+
 class CreateRun(_Strict):
     name: Name
     trainer: Trainer
     dataset: DatasetPrefix | DatasetObject
-    config: JsonConfig | YamlConfig | ObjectConfig
+    config: Configs
+    assets: Assets = []
     compute: Compute
+    # Where outputs go; the server's default results location when omitted.
+    destination: Annotated[Destination | None, Field(exclude_if=lambda v: v is None)] = None
+
+    @model_validator(mode='after')
+    def _config_size(self, info: ValidationInfo) -> CreateRun:
+        _check_total_config_size(self.config, info)
+        return self
 
     def document(self) -> dict[str, Any]:
         """The provided fields as plain JSON values, ready to merge into a run."""
@@ -157,8 +241,10 @@ class UpdateRun(CreateRun):
     name: Name | None = None
     trainer: Trainer | None = None
     dataset: DatasetPrefix | DatasetObject | None = None
-    config: JsonConfig | YamlConfig | ObjectConfig | None = None
+    config: Configs | None = None
+    assets: Assets | None = None
     compute: Compute | None = None
+    destination: Destination | None = None
 
     @model_validator(mode='after')
     def _not_empty(self) -> UpdateRun:
@@ -170,6 +256,8 @@ class UpdateRun(CreateRun):
 
 
 def _plain(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
     return value.model_dump() if isinstance(value, BaseModel) else value
 
 

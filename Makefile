@@ -21,7 +21,6 @@ BUILD_ARGS ?=
 
 HELM       ?= helm
 RELEASE    ?= giskard-wb-api
-NAMESPACE  ?= giskard
 VALUES     ?= values.yaml
 HELM_ARGS  ?=
 
@@ -35,9 +34,9 @@ help:
 	@echo "  config  Create config.mk from config.mk.example (if missing)"
 	@echo "  build   Build $(foreach t,$(TAGS),$(IMAGE):$(t)) for $(PLATFORM)"
 	@echo "  push    Build, then push those tags (requires REGISTRY)"
-	@echo "  install Install or upgrade Helm release $(RELEASE) in namespace $(NAMESPACE) with $(VALUES)"
+	@echo "  install Install or upgrade Helm release $(RELEASE) in the current kubectl context's namespace with $(VALUES)"
 	@echo "Variables (config.mk or command line): DOCKER, REGISTRY, IMAGE_NAME, TAG, TAG_LATEST, PLATFORM, BUILD_ARGS,"
-	@echo "  HELM, RELEASE, NAMESPACE, VALUES, HELM_ARGS"
+	@echo "  HELM, RELEASE, VALUES, HELM_ARGS"
 
 # Deliberately not a `config.mk:` file rule: make would then auto-create the
 # included file on every invocation.
@@ -56,12 +55,13 @@ check-registry:
 
 # Fetches the chart's dependencies (as pinned in chart/Chart.lock, registering
 # the SkyPilot Helm repository if needed), then
-# installs or upgrades the release. When REGISTRY is set, the image is the one
+# installs or upgrades the release in the current kubectl context's namespace
+# (pick another with HELM_ARGS="-n <namespace>"). When REGISTRY is set, the image is the one
 # `make push` publishes ($(IMAGE):$(TAG)), overriding image.* in $(VALUES).
-install: check-values
+helm-install: check-values
 	@$(HELM) repo list 2>/dev/null | grep -q 'helm.skypilot.co' || $(HELM) repo add skypilot https://helm.skypilot.co
 	$(HELM) dependency build chart
-	$(HELM) upgrade --install $(RELEASE) ./chart --n $(NAMESPACE) -f $(VALUES) $(if $(strip $(REGISTRY)),--set image.repository=$(IMAGE) --set image.tag=$(TAG)) $(HELM_ARGS)
+	$(HELM) upgrade --install $(RELEASE) ./chart -f $(VALUES) $(if $(strip $(REGISTRY)),--set image.repository=$(IMAGE) --set image.tag=$(TAG)) $(HELM_ARGS)
 
 check-values:
 	@test -f "$(VALUES)" || { echo "$(VALUES) not found: cp values.yaml.example $(VALUES) and edit it, or set VALUES=path" >&2; exit 1; }

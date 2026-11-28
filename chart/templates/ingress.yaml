@@ -1,3 +1,6 @@
+{{- if hasKey .Values.ingress "tls" }}
+{{- fail "ingress.tls was renamed to ingress.tlsSecrets (same format); rename it in your values" }}
+{{- end }}
 {{- if .Values.ingress.enabled -}}
 {{- $fullName := include "giskard-wb-api.fullname" . -}}
 {{- $cm := .Values.ingress.certManager -}}
@@ -31,9 +34,9 @@ spec:
   {{- with .Values.ingress.className }}
   ingressClassName: {{ . }}
   {{- end }}
-  {{- if .Values.ingress.tls }}
+  {{- if .Values.ingress.tlsSecrets }}
   tls:
-    {{- range .Values.ingress.tls }}
+    {{- range .Values.ingress.tlsSecrets }}
     - hosts:
         {{- range .hosts }}
         - {{ . | quote }}

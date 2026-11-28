@@ -39,7 +39,7 @@ Use JSON request/response bodies and conventional HTTP status codes. Prefix endp
 ## Authentication and authorization
 
 - **Require OIDC-based identity** for all training-run endpoints. Accept OAuth2 bearer **access tokens** issued for this API; validate issuer, audience, signature (using the issuer's JWKS), and expiry. Do not accept an ID token as an API access token.
-- Associate runs with the authenticated user's stable `(issuer, subject)` identity. A caller may access or modify their own runs; allow an optional configured administrator role/scope. Enforce authorization on every endpoint, including logs and results.
+- Associate runs with the authenticated user's stable `(issuer, subject)` identity. For now there are no roles: every authenticated caller may access and modify every run. Require authentication on every endpoint, including logs and results.
 - Keep Lambda.ai, SkyPilot, and MinIO credentials on the server. Never return them to the browser or include them in logs. Configure allowed browser origins explicitly. Read all settings from a YAML config file (a mounted ConfigMap in Kubernetes) and credentials from mounted Secret files, not from environment variables.
 
 ## Server behavior

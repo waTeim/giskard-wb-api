@@ -25,7 +25,7 @@ USER app
 
 # All settings come from the config file, by default
 # /etc/giskard-wb-api/config.yaml: mount it there (the Helm chart does), or
-# pass another path with --config. See config.example.yaml.
+# pass another path with --config. See config.yaml.example.
 VOLUME ["/data"]
 EXPOSE 8080
 

@@ -6,7 +6,7 @@ import pytest
 from giskard_wb_api.skypilot.client import SkyJob
 from giskard_wb_api.timeutil import now
 
-from .conftest import auth, valid_run
+from .conftest import auth, make_context, valid_run
 
 pytestmark = pytest.mark.anyio
 
@@ -46,7 +46,12 @@ async def test_creates_reads_lists_updates_and_deletes_a_run(ctx):
     assert run['name'] == 'sentiment fine-tune'
     assert run['owner']['subject'] == 'alice'
     assert run['execution'] == {'state': 'draft'}
-    assert run['results'] == {'bucket': 'giskard-results', 'prefix': f'runs/{run["id"]}/outputs/'}
+    assert run['results'] == {
+        'location': 'minio:giskard-results/runs/',
+        'store': 'minio',
+        'bucket': 'giskard-results',
+        'prefix': f'runs/{run["id"]}/outputs/',
+    }
 
     assert (await call(ctx, 'GET', f'/api/runs/{run["id"]}')).json()['id'] == run['id']
     assert (await call(ctx, 'GET', '/api/runs')).json()['total'] == 1
@@ -157,14 +162,18 @@ async def test_submits_a_skypilot_job_on_lambda_with_the_run_inputs(ctx):
         'GISKARD_DATASET_KIND': 'prefix',
         'GISKARD_DATASET_PATH': 'reviews/',
         'GISKARD_RESULTS_PREFIX': f'runs/{run["id"]}/outputs/',
-        'GISKARD_CONFIG_KEY': f'runs/{run["id"]}/inputs/config.json',
+        'GISKARD_CONFIG_COUNT': '1',
+        'GISKARD_CONFIG_1_KEY': f'runs/{run["id"]}/inputs/config.json',
         'GISKARD_MAX_RUNTIME_SECONDS': '7200',
     } == task['envs']
     # Credentials travel as SkyPilot secrets, never as plain envs.
     assert 'server-secret-key-value' not in json.dumps(task['envs'])
-    assert task['secrets']['AWS_SECRET_ACCESS_KEY'] == 'server-secret-key-value'
-    # Inline config was staged in MinIO for the job.
-    staged = ctx.storage.objects[f'giskard-results/runs/{run["id"]}/inputs/config.json']
+    assert task['secrets'] == {
+        'GISKARD_S3_MINIO_ACCESS_KEY': 'server-access-key',
+        'GISKARD_S3_MINIO_SECRET_KEY': 'server-secret-key-value',
+    }
+    # Inline config was staged in the results store for the job.
+    staged = ctx.storage.objects[f'minio:giskard-results/runs/{run["id"]}/inputs/config.json']
     assert json.loads(staged) == {'epochs': 3, 'lr': 0.0001}
 
 
@@ -253,7 +262,7 @@ async def test_stop_writes_the_marker_and_ends_as_stopped_when_the_job_exits_cle
     res = await call(ctx, 'POST', f'/api/runs/{run["id"]}/stop')
     assert res.status_code == 202
     assert res.json()['state'] == 'stopping'
-    assert f'giskard-results/runs/{run["id"]}/control/STOP' in ctx.storage.objects
+    assert f'minio:giskard-results/runs/{run["id"]}/control/STOP' in ctx.storage.objects
     assert ctx.sky.cancelled == []
 
     await ctx.service.reconcile()
@@ -398,3 +407,204 @@ async def test_restart_clears_an_interrupted_collection(ctx):
     ctx.store.update(run['id'], mark)
     ctx.service.reset_interrupted_work()
     assert ctx.store.get(run['id'])['resultsListing']['collecting'] is False
+
+
+# --- several stores
+
+R2 = {
+    'stores': {'r2': {'endpoint': 'https://acct.r2.cloudflarestorage.com', 'region': 'auto', 'access_key': 'r2-access', 'secret_key': 'r2-secret'}},
+    'storage': {
+        'allowed_dataset_locations': ['giskard-datasets', 'r2:giskard-datasets/expanded', 'r2:r2-only'],
+        'results_location': 'r2:giskard-results/runs',
+    },
+}
+
+
+@pytest.fixture
+async def ctx2():
+    context = make_context(R2)
+    context.storage.add('giskard-datasets', 'expanded/t40/context_cache/a.npy', store='r2')
+    context.storage.add('r2-only', 't40/vroot.h5', store='r2')
+    yield context
+    await context.close()
+
+
+async def test_records_the_store_each_reference_resolves_to(ctx2):
+    run = await create_run(ctx2, dataset={'bucket': 'r2-only', 'prefix': 't40/'})
+    assert run['dataset'] == {'store': 'r2', 'bucket': 'r2-only', 'prefix': 't40/'}
+    assert run['trainer']['store'] == 'minio'
+    assert run['results'] == {
+        'location': 'r2:giskard-results/runs/',
+        'store': 'r2',
+        'bucket': 'giskard-results',
+        'prefix': f'runs/{run["id"]}/outputs/',
+    }
+
+
+async def test_asks_for_a_store_when_a_reference_matches_locations_in_several(ctx2):
+    # giskard-datasets/expanded/... is approved in both stores.
+    dataset = {'bucket': 'giskard-datasets', 'prefix': 'expanded/t40/'}
+    res = await call(ctx2, 'POST', '/api/runs', {**valid_run(), 'dataset': dataset})
+    assert res.status_code == 422
+    assert res.json()['details'] == ['dataset matches approved locations in several stores (minio, r2); set store']
+
+    run = await create_run(ctx2, dataset={**dataset, 'store': 'r2'})
+    assert run['dataset']['store'] == 'r2'
+
+
+async def test_checks_existence_in_the_named_store(ctx2):
+    # The object exists in r2 only, so a reference to it in minio is missing.
+    res = await call(ctx2, 'POST', '/api/runs', {**valid_run(), 'dataset': {'store': 'minio', 'bucket': 'giskard-datasets', 'prefix': 'expanded/t40/'}})
+    assert res.status_code == 422
+    assert res.json()['details'] == ['dataset minio:giskard-datasets/expanded/t40/ has no objects']
+    res = await call(ctx2, 'POST', '/api/runs', {**valid_run(), 'dataset': {'store': 'nope', 'bucket': 'r2-only', 'prefix': 't40/'}})
+    assert res.json()['details'] == ['dataset is not in an approved storage location']
+
+
+async def test_passes_each_used_store_to_the_job_and_keeps_results_in_the_results_store(ctx2):
+    run = await create_run(ctx2, dataset={'bucket': 'r2-only', 'prefix': 't40/'})
+    assert (await call(ctx2, 'POST', f'/api/runs/{run["id"]}/start')).status_code == 202
+    await ctx2.service.idle()
+    _name, task = ctx2.sky.launches[0]
+    envs = task['envs']
+    assert (envs['GISKARD_TRAINER_STORE'], envs['GISKARD_DATASET_STORE']) == ('minio', 'r2')
+    assert (envs['GISKARD_CONFIG_1_STORE'], envs['GISKARD_RESULTS_STORE']) == ('r2', 'r2')
+    assert envs['GISKARD_S3_R2_ENDPOINT'] == 'https://acct.r2.cloudflarestorage.com'
+    assert envs['GISKARD_S3_R2_REGION'] == 'auto'
+    assert set(task['secrets']) == {
+        'GISKARD_S3_MINIO_ACCESS_KEY', 'GISKARD_S3_MINIO_SECRET_KEY', 'GISKARD_S3_R2_ACCESS_KEY', 'GISKARD_S3_R2_SECRET_KEY'
+    }
+    assert 'r2-secret' not in json.dumps(envs)
+    assert f'r2:giskard-results/runs/{run["id"]}/inputs/config.json' in ctx2.storage.objects
+
+    assert (await call(ctx2, 'POST', f'/api/runs/{run["id"]}/stop')).status_code == 202
+    assert f'r2:giskard-results/runs/{run["id"]}/control/STOP' in ctx2.storage.objects
+
+    ctx2.storage.add('giskard-results', f'runs/{run["id"]}/outputs/model.bin', store='r2')
+    ctx2.storage.add('giskard-results', f'runs/{run["id"]}/outputs/wrong-store.bin', store='minio')
+    await call(ctx2, 'POST', f'/api/runs/{run["id"]}/collect')
+    await ctx2.service.idle()
+    results = (await call(ctx2, 'GET', f'/api/runs/{run["id"]}/results')).json()
+    assert results['store'] == 'r2'
+    assert [o['path'] for o in results['objects']] == ['model.bin']
+    assert results['objects'][0]['url'].startswith('https://r2.example.com/giskard-results/')
+
+
+async def test_runs_created_before_stores_existed_use_the_default_store(ctx):
+    run = await create_run(ctx)
+
+    def legacy(r):
+        for ref in (r['trainer'], r['dataset'], r['results']):
+            ref.pop('store')
+        return r
+
+    ctx.store.update(run['id'], legacy)
+    assert (await call(ctx, 'POST', f'/api/runs/{run["id"]}/start')).status_code == 202
+    await ctx.service.idle()
+    _name, task = ctx.sky.launches[0]
+    assert {task['envs'][f'GISKARD_{r}_STORE'] for r in ('TRAINER', 'DATASET', 'CONFIG_1', 'RESULTS')} == {'minio'}
+
+
+# --- layered configs
+
+
+BASE = {'object': {'bucket': 'giskard-artifacts', 'key': 'configs/base.yaml'}}
+
+
+async def test_layers_configs_in_order_and_stages_each_inline_one(ctx):
+    configs = [BASE, {'format': 'yaml', 'value': 'branches:\n  jepa:\n    epochs: 3\n'}, {'format': 'json', 'value': {'lr': 0.1}}]
+    run = await create_run(ctx, config=configs)
+    assert run['config'][0] == {'object': {'store': 'minio', 'bucket': 'giskard-artifacts', 'key': 'configs/base.yaml'}}
+    assert [c.get('format') for c in run['config']] == [None, 'yaml', 'json']
+    assert (await call(ctx, 'POST', f'/api/runs/{run["id"]}/start')).status_code == 202
+    await ctx.service.idle()
+    _name, task = ctx.sky.launches[0]
+    envs = task['envs']
+    inputs = f'runs/{run["id"]}/inputs/'
+    assert envs['GISKARD_CONFIG_COUNT'] == '3'
+    assert [envs[f'GISKARD_CONFIG_{i}_KEY'] for i in (1, 2, 3)] == [
+        'configs/base.yaml', f'{inputs}config-2.yaml', f'{inputs}config-3.json'
+    ]
+    assert [envs[f'GISKARD_CONFIG_{i}_BUCKET'] for i in (1, 2, 3)] == ['giskard-artifacts', 'giskard-results', 'giskard-results']
+    assert ctx.storage.objects[f'minio:giskard-results/{inputs}config-2.yaml'] == 'branches:\n  jepa:\n    epochs: 3\n'
+    assert json.loads(ctx.storage.objects[f'minio:giskard-results/{inputs}config-3.json']) == {'lr': 0.1}
+
+
+async def test_checks_every_config_object_and_names_it(ctx):
+    configs = [
+        BASE,
+        {'object': {'bucket': 'giskard-datasets', 'key': 'configs/x.yaml'}},
+        {'object': {'bucket': 'giskard-artifacts', 'key': 'configs/missing.yaml'}},
+    ]
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'config': configs})
+    assert res.status_code == 422
+    assert res.json()['details'] == ['config[1].object is not in an approved storage location']
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'config': [configs[0], configs[2]]})
+    assert res.json()['details'] == ['config object minio:giskard-artifacts/configs/missing.yaml does not exist']
+
+
+@pytest.mark.parametrize(
+    'config',
+    [[], [BASE] * 9, [BASE, {'format': 'yaml', 'value': '- not a mapping\n'}], [{'format': 'toml', 'value': 'a = 1'}]],
+    ids=['empty', 'too-many', 'not-a-mapping', 'bad-format'],
+)
+async def test_rejects_invalid_config_lists(ctx, config):
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'config': config})
+    assert res.status_code == 400, res.text
+
+
+async def test_limits_the_total_size_of_inline_configs(ctx):
+    half = {'format': 'yaml', 'value': 'a: "' + 'x' * (150 * 1024) + '"\n'}
+    assert (await call(ctx, 'POST', '/api/runs', {**valid_run(), 'config': [half]})).status_code == 201
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'config': [half, half]})
+    assert res.status_code == 400
+    assert 'together exceed' in res.text
+
+
+async def test_patch_can_replace_one_config_with_a_list(ctx):
+    run = await create_run(ctx)
+    res = await call(ctx, 'PATCH', f'/api/runs/{run["id"]}', {'config': [BASE, {'format': 'json', 'value': {'epochs': 1}}]})
+    assert res.status_code == 200, res.text
+    assert len(res.json()['config']) == 2
+
+
+
+# --- assets
+
+
+MAP = {'bucket': 'giskard-artifacts', 'key': 'configs/regime-map-40a.json'}
+
+
+async def test_places_assets_next_to_the_configs(ctx):
+    ctx.storage.add('giskard-artifacts', 'configs/regime-map-40a.json', '{}')
+    run = await create_run(ctx, config=[BASE], assets=[MAP])
+    assert run['assets'] == [{**MAP, 'store': 'minio'}]
+    assert (await call(ctx, 'POST', f'/api/runs/{run["id"]}/start')).status_code == 202
+    await ctx.service.idle()
+    envs = ctx.sky.launches[0][1]['envs']
+    assert (envs['GISKARD_ASSET_COUNT'], envs['GISKARD_ASSET_1_FILE']) == ('1', 'regime-map-40a.json')
+    assert 'assets' not in await create_run(ctx)
+
+
+async def test_checks_assets_like_config_objects(ctx):
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'assets': [MAP]})
+    assert res.status_code == 422
+    assert res.json()['details'] == ['asset minio:giskard-artifacts/configs/regime-map-40a.json does not exist']
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'assets': [{'bucket': 'giskard-datasets', 'key': 'x.json'}]})
+    assert res.json()['details'] == ['assets[0] is not in an approved storage location']
+
+
+@pytest.mark.parametrize(
+    'assets',
+    [
+        [MAP, {'bucket': 'other-bucket', 'key': 'configs/regime-map-40a.json'}],
+        [{'bucket': 'giskard-artifacts', 'key': 'configs/1-base.yaml'}],
+        [{'bucket': 'giskard-artifacts', 'key': 'configs/a map.json'}],
+        [MAP] * 17,
+        None,
+    ],
+    ids=['duplicate-name', 'looks-like-a-config', 'unsafe-name', 'too-many', 'null'],
+)
+async def test_rejects_invalid_assets(ctx, assets):
+    res = await call(ctx, 'POST', '/api/runs', {**valid_run(), 'assets': assets})
+    assert res.status_code == 400, res.text

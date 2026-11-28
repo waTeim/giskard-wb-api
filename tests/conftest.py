@@ -1,4 +1,4 @@
-"""Test harness: a local OIDC signing key, in-memory MinIO and a scriptable SkyPilot fake."""
+"""Test harness: a local OIDC signing key, in-memory object storage and a scriptable SkyPilot fake."""
 
 from __future__ import annotations
 
@@ -16,10 +16,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from giskard_wb_api.app import build_app
 from giskard_wb_api.auth import Authenticator, JwksKeySource
 from giskard_wb_api.config import Config, parse_config
+from giskard_wb_api.configs.service import ConfigService
+from giskard_wb_api.configs.store import ConfigStore
 from giskard_wb_api.runs.service import RunService
 from giskard_wb_api.runs.store import RunStore
 from giskard_wb_api.skypilot.client import SkyJob
-from giskard_wb_api.storage import ListResult, StoredObject
+from giskard_wb_api.storage import DirListing, ListResult, StoredObject
 
 ISSUER = 'https://idp.test/realms/giskard'
 AUDIENCE = 'giskard-api'
@@ -29,8 +31,6 @@ TEST_CONFIG: dict[str, Any] = {
     'oidc': {
         'issuer': ISSUER,
         'audience': [AUDIENCE],
-        'admin_role': 'giskard-admin',
-        'roles_claim': 'realm_access.roles',
     },
     'minio': {
         'endpoint': 'http://minio.internal:9000',
@@ -61,34 +61,61 @@ def make_config(overrides: dict[str, Any] | None = None) -> Config:
 
 
 class FakeStorage:
+    """In-memory object storage; objects are keyed `<store>:<bucket>/<key>`."""
+
     def __init__(self) -> None:
         self.objects: dict[str, str] = {}
         self.fail_puts = False
+        self.fail_lists = False
 
-    def add(self, bucket: str, key: str, body: str = 'x') -> None:
-        self.objects[f'{bucket}/{key}'] = body
+    def add(self, bucket: str, key: str, body: str = 'x', store: str = 'minio') -> None:
+        self.objects[f'{store}:{bucket}/{key}'] = body
 
-    async def object_exists(self, bucket: str, key: str) -> bool:
-        return f'{bucket}/{key}' in self.objects
+    async def object_exists(self, store: str, bucket: str, key: str) -> bool:
+        return f'{store}:{bucket}/{key}' in self.objects
 
-    async def prefix_has_objects(self, bucket: str, prefix: str) -> bool:
-        return any(k.startswith(f'{bucket}/{prefix}') for k in self.objects)
+    async def prefix_has_objects(self, store: str, bucket: str, prefix: str) -> bool:
+        return any(k.startswith(f'{store}:{bucket}/{prefix}') for k in self.objects)
 
-    async def list(self, bucket: str, prefix: str, max_objects: int) -> ListResult:
+    async def list(self, store: str, bucket: str, prefix: str, max_objects: int) -> ListResult:
+        head = f'{store}:{bucket}/'
         objects = [
-            StoredObject(k[len(bucket) + 1 :], len(v), datetime.fromtimestamp(0, UTC), 'e')
+            StoredObject(k[len(head) :], len(v), datetime.fromtimestamp(0, UTC), 'e')
             for k, v in self.objects.items()
-            if k.startswith(f'{bucket}/{prefix}')
+            if k.startswith(head + prefix)
         ]
         return ListResult(objects, False)
 
-    async def put_object(self, bucket: str, key: str, body: str, content_type: str) -> None:
-        if self.fail_puts:
-            raise RuntimeError('minio down')
-        self.objects[f'{bucket}/{key}'] = body
+    async def list_dir(self, store: str, bucket: str, prefix: str, limit: int, cursor: str | None) -> DirListing:
+        if self.fail_lists:
+            raise RuntimeError('storage down')
+        head = f'{store}:{bucket}/'
+        entries: dict[str, StoredObject | None] = {}
+        for k in sorted(self.objects):
+            if not k.startswith(head + prefix):
+                continue
+            rest = k[len(head + prefix) :]
+            if '/' in rest:
+                entries.setdefault(prefix + rest.split('/', 1)[0] + '/', None)
+            elif rest:
+                entries[prefix + rest] = StoredObject(prefix + rest, len(self.objects[k]), datetime.fromtimestamp(0, UTC))
+        names = sorted(entries)
+        start = int(cursor or 0)
+        page = names[start : start + limit]
+        more = start + limit < len(names)
+        return DirListing(
+            [n for n in page if entries[n] is None],
+            [o for n in page if (o := entries[n]) is not None],
+            str(start + limit) if more else None,
+        )
 
-    def presign_get(self, bucket: str, key: str, ttl_seconds: int) -> str:
-        return f'https://minio.example.com/{bucket}/{key}?X-Amz-Expires={ttl_seconds}&X-Amz-Signature=sig'
+    async def put_object(self, store: str, bucket: str, key: str, body: str, content_type: str) -> None:
+        if self.fail_puts:
+            raise RuntimeError('storage down')
+        self.objects[f'{store}:{bucket}/{key}'] = body
+
+    def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
+        return f'https://{store}.example.com/{bucket}/{key}?X-Amz-Expires={ttl_seconds}&X-Amz-Signature=sig'
 
 
 class FakeSky:
@@ -150,7 +177,6 @@ JWKS = {
 
 def token(
     sub: str = 'alice',
-    roles: list[str] | None = None,
     issuer: str = ISSUER,
     audience: str = AUDIENCE,
     expires_at: int | None = None,
@@ -160,7 +186,6 @@ def token(
 ) -> str:
     now = int(time.time())
     payload = {
-        'realm_access': {'roles': roles or []},
         'scope': 'openid giskard',
         'iss': issuer,
         'aud': audience,
@@ -183,6 +208,7 @@ class Context:
     client: httpx.AsyncClient
     service: RunService
     store: RunStore
+    configs: ConfigStore
     storage: FakeStorage
     sky: FakeSky
     config: Config
@@ -200,10 +226,11 @@ def make_context(overrides: dict[str, Any] | None = None) -> Context:
     storage.add('giskard-artifacts', 'wheels/trainer-1.0.0-py3-none-any.whl')
     storage.add('giskard-datasets', 'reviews/train.parquet')
     storage.add('giskard-artifacts', 'configs/base.yaml', 'epochs: 1\n')
-    service = RunService(config, store, storage, sky)
-    app = build_app(config, Authenticator(config.oidc, JwksKeySource(lambda: JWKS)), service)
+    configs = ConfigStore(store.connection)
+    service = RunService(config, store, storage, sky, configs)
+    app = build_app(config, Authenticator(config.oidc, JwksKeySource(lambda: JWKS)), service, ConfigService(configs))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
-    return Context(client, service, store, storage, sky, config)
+    return Context(client, service, store, configs, storage, sky, config)
 
 
 @pytest.fixture

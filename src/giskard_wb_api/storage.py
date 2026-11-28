@@ -1,4 +1,5 @@
-"""MinIO (S3 API) access. All credentials stay in this process; callers only get
+"""Object storage access over the S3 API, for one or more named stores (MinIO,
+Cloudflare R2, ...). All credentials stay in this process; callers only get
 object metadata and short-lived presigned GET URLs.
 
 boto3 is synchronous, so every network call runs in a worker thread.
@@ -7,6 +8,7 @@ boto3 is synchronous, so every network call runs in a worker thread.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -15,7 +17,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
-from .config import MinioConfig
+from .config import StoreConfig
 
 
 @dataclass(frozen=True)
@@ -32,22 +34,71 @@ class ListResult:
     truncated: bool
 
 
-class ObjectStorage(Protocol):
-    async def object_exists(self, bucket: str, key: str) -> bool: ...
+@dataclass(frozen=True)
+class DirListing:
+    """One level under a prefix: sub-prefixes ("folders", ending in '/') and objects."""
 
-    async def prefix_has_objects(self, bucket: str, prefix: str) -> bool:
+    folders: list[str]
+    objects: list[StoredObject]
+    # Opaque token for the next page, if any.
+    cursor: str | None
+
+
+class ObjectStorage(Protocol):
+    """Every call names the store (a key of `Config.stores`) holding the bucket."""
+
+    async def object_exists(self, store: str, bucket: str, key: str) -> bool: ...
+
+    async def prefix_has_objects(self, store: str, bucket: str, prefix: str) -> bool:
         """True if at least one object exists under the prefix."""
         ...
 
-    async def list(self, bucket: str, prefix: str, max_objects: int) -> ListResult: ...
+    async def list(self, store: str, bucket: str, prefix: str, max_objects: int) -> ListResult: ...
 
-    async def put_object(self, bucket: str, key: str, body: str, content_type: str) -> None: ...
+    async def list_dir(self, store: str, bucket: str, prefix: str, limit: int, cursor: str | None) -> DirListing:
+        """One level under `prefix` (delimiter '/'), at most `limit` entries per page."""
+        ...
 
-    def presign_get(self, bucket: str, key: str, ttl_seconds: int) -> str: ...
+    async def put_object(self, store: str, bucket: str, key: str, body: str, content_type: str) -> None: ...
+
+    def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str: ...
 
 
-class MinioStorage:
-    def __init__(self, config: MinioConfig):
+class S3Storage:
+    """ObjectStorage over the configured stores, one S3Store each."""
+
+    def __init__(self, stores: Mapping[str, StoreConfig]):
+        self._stores = {name: S3Store(config) for name, config in stores.items()}
+
+    def _get(self, store: str) -> S3Store:
+        try:
+            return self._stores[store]
+        except KeyError:
+            raise ValueError(f'Unknown store "{store}"') from None
+
+    async def object_exists(self, store: str, bucket: str, key: str) -> bool:
+        return await self._get(store).object_exists(bucket, key)
+
+    async def prefix_has_objects(self, store: str, bucket: str, prefix: str) -> bool:
+        return await self._get(store).prefix_has_objects(bucket, prefix)
+
+    async def list(self, store: str, bucket: str, prefix: str, max_objects: int) -> ListResult:
+        return await self._get(store).list(bucket, prefix, max_objects)
+
+    async def list_dir(self, store: str, bucket: str, prefix: str, limit: int, cursor: str | None) -> DirListing:
+        return await self._get(store).list_dir(bucket, prefix, limit, cursor)
+
+    async def put_object(self, store: str, bucket: str, key: str, body: str, content_type: str) -> None:
+        await self._get(store).put_object(bucket, key, body, content_type)
+
+    def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
+        return self._get(store).presign_get(bucket, key, ttl_seconds)
+
+
+class S3Store:
+    """One S3-compatible store."""
+
+    def __init__(self, config: StoreConfig):
         def client(endpoint: str):
             return boto3.client(
                 's3',
@@ -58,6 +109,10 @@ class MinioStorage:
                 config=BotoConfig(
                     signature_version='s3v4',
                     s3={'addressing_style': 'path' if config.force_path_style else 'auto'},
+                    # Only send/verify checksums when the operation requires them; some
+                    # S3-compatible stores reject the default CRC headers of newer boto3.
+                    request_checksum_calculation='when_required',
+                    response_checksum_validation='when_required',
                 ),
             )
 
@@ -101,6 +156,23 @@ class MinioStorage:
 
     async def list(self, bucket: str, prefix: str, max_objects: int) -> ListResult:
         return await asyncio.to_thread(self._list, bucket, prefix, max_objects)
+
+    def _list_dir(self, bucket: str, prefix: str, limit: int, cursor: str | None) -> DirListing:
+        params = {'Bucket': bucket, 'Prefix': prefix, 'Delimiter': '/', 'MaxKeys': limit}
+        if cursor:
+            params['ContinuationToken'] = cursor
+        out = self._client.list_objects_v2(**params)
+        folders = [p['Prefix'] for p in out.get('CommonPrefixes', []) if p.get('Prefix')]
+        objects = [
+            StoredObject(o['Key'], o.get('Size', 0), o.get('LastModified'))
+            # Skip the zero-byte "folder marker" some tools create for the prefix itself.
+            for o in out.get('Contents', [])
+            if o.get('Key') and o['Key'] != prefix
+        ]
+        return DirListing(folders, objects, out.get('NextContinuationToken') if out.get('IsTruncated') else None)
+
+    async def list_dir(self, bucket: str, prefix: str, limit: int, cursor: str | None) -> DirListing:
+        return await asyncio.to_thread(self._list_dir, bucket, prefix, limit, cursor)
 
     async def put_object(self, bucket: str, key: str, body: str, content_type: str) -> None:
         await asyncio.to_thread(

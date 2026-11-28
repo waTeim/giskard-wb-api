@@ -42,6 +42,11 @@ class RunStore:
             """
         )
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The shared connection, so saved configs can be locked in a run's transaction."""
+        return self._db
+
     def close(self) -> None:
         self._db.close()
 

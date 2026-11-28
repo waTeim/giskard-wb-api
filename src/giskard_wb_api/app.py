@@ -10,7 +10,10 @@ from pydantic import ValidationError
 
 from .auth import AuthError, Authenticator
 from .config import Config
+from .configs.routes import config_router
+from .configs.service import ConfigService
 from .errors import ApiError
+from .options import options_router
 from .runs.routes import run_router
 from .runs.service import RunService
 
@@ -21,7 +24,9 @@ def _validation_details(err: ValidationError | RequestValidationError) -> list[d
     return [{'path': '.'.join(str(p) for p in e['loc']), 'message': e['msg']} for e in err.errors()]
 
 
-def build_app(config: Config, authenticator: Authenticator, service: RunService, lifespan=None) -> FastAPI:
+def build_app(
+    config: Config, authenticator: Authenticator, service: RunService, configs: ConfigService, lifespan=None
+) -> FastAPI:
     # No generated docs: the API is described in README.md, and /docs would be unauthenticated.
     app = FastAPI(title='giskard-wb-api', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.authenticator = authenticator
@@ -70,4 +75,6 @@ def build_app(config: Config, authenticator: Authenticator, service: RunService,
         return JSONResponse({'error': 'internal_error', 'message': 'Internal server error'}, status_code=500)
 
     app.include_router(run_router(service, config))
+    app.include_router(config_router(configs, config))
+    app.include_router(options_router(config, service.storage))
     return app

@@ -37,7 +37,7 @@ SkyPilot API server: {{ include "giskard-wb-api.skypilotEndpoint" . }}
 {{- end }}
 
 Server configuration: ConfigMap {{ include "giskard-wb-api.fullname" . }} (config.yaml).
-Credentials: Secret {{ include "giskard-wb-api.secretName" . }} (mounted as files).
+Credentials (mounted as files): {{ if or .Values.secrets.existingSecret (include "giskard-wb-api.createsSecret" .) }}Secret {{ include "giskard-wb-api.secretName" . }}{{ end }}{{ range $name, $s := (.Values.secrets.stores | default dict) }}, Secret {{ $s.existingSecret }} (store {{ $name }}){{ end }}.
 Run database: {{ if .Values.persistence.enabled }}PVC {{ include "giskard-wb-api.pvcName" . }} (kept on uninstall){{ else }}emptyDir — run history is lost when the pod restarts!{{ end }}
 
 Run `helm test {{ .Release.Name }} -n {{ .Release.Namespace }}` to check the deployment.

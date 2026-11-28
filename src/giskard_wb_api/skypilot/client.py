@@ -139,8 +139,17 @@ class SdkSkyPilotClient:
         return int(job_ids)
 
     def _queue(self, job_ids: list[int] | None = None, name: str | None = None) -> list[SkyJob]:
+        # all_users: without it SkyPilot lists only jobs submitted under this client's
+        # current user identity, which changes (e.g. across redeploys). Older jobs then
+        # look missing and their runs never leave an active state. Cancel by job ID is
+        # bounded by workspace, not user, so it needs no such flag.
         request_id = self._jobs.queue_v2(
-            refresh=False, skip_finished=False, job_ids=job_ids, name_match=name, fields=_QUEUE_FIELDS
+            refresh=False,
+            skip_finished=False,
+            all_users=True,
+            job_ids=job_ids,
+            name_match=name,
+            fields=_QUEUE_FIELDS,
         )
         records, *_counts = self._sky.get(request_id)
         return [_job(r) for r in records]

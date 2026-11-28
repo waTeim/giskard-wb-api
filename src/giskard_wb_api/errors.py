@@ -10,5 +10,5 @@ class ApiError(Exception):
         self.details = details
 
 
-def not_found() -> ApiError:
-    return ApiError(404, 'not_found', 'Run not found')
+def not_found(what: str = 'Run') -> ApiError:
+    return ApiError(404, 'not_found', f'{what} not found')

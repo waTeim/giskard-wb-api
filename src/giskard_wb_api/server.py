@@ -13,10 +13,12 @@ import uvicorn
 from .app import build_app
 from .auth import Authenticator, remote_key_source
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
+from .configs.service import ConfigService
+from .configs.store import ConfigStore
 from .runs.service import RunService
 from .runs.store import RunStore
 from .skypilot.client import SdkSkyPilotClient
-from .storage import MinioStorage
+from .storage import S3Storage
 
 log = logging.getLogger('giskard_wb_api')
 
@@ -33,6 +35,7 @@ async def _poll(service: RunService, interval: int) -> None:
 
 def create_app(config: Config):
     store = RunStore(config.database_path)
+    config_store = ConfigStore(store.connection)
     authenticator = Authenticator(config.oidc, remote_key_source(config.oidc))
     # The SkyPilot SDK takes its API server and token only from SKYPILOT_*
     # environment variables or ~/.sky/config.yaml. Hand them over in-process
@@ -41,11 +44,8 @@ def create_app(config: Config):
         os.environ['SKYPILOT_API_SERVER_ENDPOINT'] = config.sky.api_server_endpoint
     if config.sky.service_account_token:
         os.environ['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] = config.sky.service_account_token
-    secrets = [config.minio.secret_key, config.minio.job_secret_key, config.minio.access_key, config.minio.job_access_key]
-    if config.sky.service_account_token:
-        secrets.append(config.sky.service_account_token)
-    sky = SdkSkyPilotClient(config.sky, secrets)
-    service = RunService(config, store, MinioStorage(config.minio), sky)
+    sky = SdkSkyPilotClient(config.sky, config.credentials())
+    service = RunService(config, store, S3Storage(config.stores), sky, config_store)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
@@ -59,7 +59,7 @@ def create_app(config: Config):
             sky.close()
             store.close()
 
-    return build_app(config, authenticator, service, lifespan)
+    return build_app(config, authenticator, service, ConfigService(config_store), lifespan)
 
 
 # server.log_level also accepts the pino names used by earlier versions of this server.

@@ -98,10 +98,13 @@ spec:
         - name: config
           configMap:
             name: {{ include "giskard-wb-api.fullname" . }}
+        # The main Secret plus one Secret per store (secrets.stores), as files
+        # named by the config key each credential sets.
         - name: secrets
-          secret:
-            secretName: {{ include "giskard-wb-api.secretName" . }}
+          projected:
             defaultMode: 0400
+            sources:
+              {{- include "giskard-wb-api.secretSources" . | trim | nindent 14 }}
         - name: data
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:

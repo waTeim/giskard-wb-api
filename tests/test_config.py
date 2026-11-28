@@ -3,12 +3,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from giskard_wb_api.config import GpuOption, StorageLocation, load_config
+from giskard_wb_api.config import GpuOption, StorageLocation, load_config, parse_config
 from giskard_wb_api.server import main
 
 from .conftest import TEST_CONFIG, make_config, merged
 
-EXAMPLE = Path(__file__).parent.parent / 'config.example.yaml'
+EXAMPLE = Path(__file__).parent.parent / 'config.yaml.example'
 
 
 def write_config(tmp_path, doc) -> Path:
@@ -38,15 +38,15 @@ def test_loads_a_yaml_file_and_applies_defaults(tmp_path):
     assert config.oidc.require_at_jwt_type is True
     assert config.oidc.algorithms == ('RS256', 'PS256', 'ES256')
     assert config.allowed_dataset_locations == (
-        StorageLocation('giskard-datasets', 'public/'),
-        StorageLocation('giskard-datasets', 'team/'),
+        StorageLocation('giskard-datasets', 'public/', 'minio'),
+        StorageLocation('giskard-datasets', 'team/', 'minio'),
     )
     assert config.gpus == (GpuOption('H100', (1, 8)), GpuOption('A10', (1,)))
     assert config.sky.api_server_endpoint == 'http://skypilot.skypilot.svc:80'
     assert config.sky.threads == 8
     # Job credentials and endpoints fall back to the server's.
-    assert config.minio.job_secret_key == 'server-secret-key-value'
-    assert config.minio.job_endpoint == 'https://minio.example.com'
+    assert config.store('minio').job_secret_key == 'server-secret-key-value'
+    assert config.store('minio').job_endpoint == 'https://minio.example.com'
 
 
 def test_reads_credentials_from_files_in_secrets_dir(tmp_path):
@@ -58,9 +58,9 @@ def test_reads_credentials_from_files_in_secrets_dir(tmp_path):
     # Kubernetes Secret volumes also contain ..data and timestamped directories.
     (secrets / '..data').mkdir()
     config = load_config(write_config(tmp_path, {**without_credentials(), 'secrets_dir': 'secrets'}))
-    assert config.minio.access_key == 'file-access-key'
-    assert config.minio.secret_key == 'file-secret-key'
-    assert config.minio.job_access_key == 'file-access-key'
+    assert config.store('minio').access_key == 'file-access-key'
+    assert config.store('minio').secret_key == 'file-secret-key'
+    assert config.store('minio').job_access_key == 'file-access-key'
     assert config.sky.service_account_token == 'sky_token'
 
 
@@ -87,8 +87,8 @@ def test_reports_every_missing_required_setting():
 
 
 def test_rejects_unknown_keys_so_typos_fail_at_startup():
-    with pytest.raises(ValueError, match=r'oidc\.admin_rol: Extra inputs are not permitted'):
-        make_config({'oidc': {'admin_rol': 'giskard-admin'}})
+    with pytest.raises(ValueError, match=r'oidc\.audiance: Extra inputs are not permitted'):
+        make_config({'oidc': {'audiance': ['giskard']}})
 
 
 @pytest.mark.parametrize(
@@ -102,6 +102,10 @@ def test_rejects_unknown_keys_so_typos_fail_at_startup():
         ({'minio': {'force_path_style': 'maybe'}}, 'minio.force_path_style'),
         ({'skypilot': {'threads': 0}}, 'skypilot.threads'),
         ({'runs': {'stop_grace_seconds': -1}}, 'runs.stop_grace_seconds'),
+        ({'skypilot': {'trainer_requirements': ['--index-url=https://evil']}}, 'Invalid trainer requirement'),
+        ({'skypilot': {'trainer_requirements': ['torch @ https://x/t.whl']}}, 'Invalid trainer requirement'),
+        ({'skypilot': {'trainer_requirements': ['torch==2.13; python_version>"3"']}}, 'Invalid trainer requirement'),
+        ({'skypilot': {'torch_backend': 'cu129 --extra'}}, 'skypilot.torch_backend'),
     ],
 )
 def test_rejects_invalid_values(override, message):
@@ -118,7 +122,7 @@ def test_rejects_unreadable_files(tmp_path):
 
 def test_the_example_config_is_valid():
     config = load_config(EXAMPLE)
-    assert config.minio.secret_key
+    assert config.store('minio').secret_key
 
 
 def test_the_command_line_reports_a_bad_config(tmp_path, capsys):
@@ -126,3 +130,88 @@ def test_the_command_line_reports_a_bad_config(tmp_path, capsys):
         main(['--config', str(tmp_path / 'missing.yaml')])
     assert exit_info.value.code == 2
     assert 'Cannot read config file' in capsys.readouterr().err
+
+
+R2_STORE = {'endpoint': 'https://acct.r2.cloudflarestorage.com', 'region': 'auto', 'access_key': 'r2-a', 'secret_key': 'r2-s'}
+
+
+def test_named_stores_and_store_prefixed_locations():
+    config = make_config(
+        {
+            'stores': {'r2': {**R2_STORE, 'job_max_mbps': 400}},
+            'storage': {
+                'allowed_dataset_locations': ['giskard-datasets', 'r2:giskard-datasets/expanded', 'r2:s3://other'],
+                'results_location': 'r2:giskard-results/runs',
+            },
+        }
+    )
+    assert set(config.stores) == {'minio', 'r2'}
+    # With the minio section and other stores, minio stays the default.
+    assert config.default_store == 'minio'
+    assert config.allowed_trainer_locations == (StorageLocation('giskard-artifacts', 'wheels/', 'minio'),)
+    assert config.allowed_dataset_locations == (
+        StorageLocation('giskard-datasets', '', 'minio'),
+        StorageLocation('giskard-datasets', 'expanded/', 'r2'),
+        StorageLocation('other', '', 'r2'),
+    )
+    assert config.results == StorageLocation('giskard-results', 'runs/', 'r2')
+    r2 = config.store('r2')
+    assert (r2.public_endpoint, r2.job_endpoint, r2.job_secret_key, r2.job_max_mbps) == (
+        R2_STORE['endpoint'], R2_STORE['endpoint'], 'r2-s', 400
+    )
+    assert config.store('minio').job_max_mbps is None
+    assert 'r2-s' in config.credentials() and 'server-secret-key-value' in config.credentials()
+
+
+def test_works_without_the_minio_section():
+    doc = {k: v for k, v in TEST_CONFIG.items() if k != 'minio'}
+    config = parse_config({**doc, 'stores': {'r2': R2_STORE}})
+    assert config.default_store == 'r2'
+    assert config.results.store == 'r2'
+
+
+@pytest.mark.parametrize(
+    'override, message',
+    [
+        ({'stores': {'minio': R2_STORE}}, 'stores.minio: conflicts with the minio section'),
+        ({'stores': {'R2': R2_STORE}}, 'Invalid store name'),
+        ({'stores': {'r2': {**R2_STORE, 'job_max_mbps': 0}}}, 'stores.r2.job_max_mbps'),
+        ({'storage': {'results_location': 'r2:giskard-results/runs'}}, 'unknown store "r2"'),
+        ({'storage': {'default_store': 'r2'}}, 'storage.default_store: unknown store'),
+    ],
+)
+def test_rejects_invalid_store_settings(override, message):
+    with pytest.raises(ValueError, match=message):
+        make_config(override)
+
+
+def test_needs_a_default_store_when_several_stores_and_no_minio():
+    doc = {k: v for k, v in TEST_CONFIG.items() if k != 'minio'}
+    stores = {'r2': R2_STORE, 'b2': {**R2_STORE, 'region': 'us-west-004'}}
+    with pytest.raises(ValueError, match='default_store: required'):
+        parse_config({**doc, 'stores': stores})
+    assert parse_config({**doc, 'stores': stores, 'storage': {**doc['storage'], 'default_store': 'b2'}}).default_store == 'b2'
+    with pytest.raises(ValueError, match='a minio section or at least one entry in stores is required'):
+        parse_config(doc)
+
+
+def test_reads_named_store_credentials_from_secrets_dir(tmp_path):
+    secrets = tmp_path / 'secrets'
+    secrets.mkdir()
+    (secrets / 'stores.r2.access_key').write_text('file-r2-access\n')
+    (secrets / 'stores.r2.secret_key').write_text('file-r2-secret\n')
+    (secrets / 'stores.r2.unrelated').write_text('ignored')
+    r2 = {k: v for k, v in R2_STORE.items() if not k.endswith('_key')}
+    config = load_config(write_config(tmp_path, {**TEST_CONFIG, 'stores': {'r2': r2}, 'secrets_dir': 'secrets'}))
+    assert config.store('r2').access_key == 'file-r2-access'
+    assert config.store('r2').job_secret_key == 'file-r2-secret'
+    with pytest.raises(ValueError, match='stores.r2.access_key is set both'):
+        load_config(write_config(tmp_path, {**TEST_CONFIG, 'stores': {'r2': R2_STORE}, 'secrets_dir': 'secrets'}))
+
+
+def test_accepts_trainer_pins_and_a_fixed_torch_backend():
+    config = make_config({'skypilot': {'trainer_requirements': ['torch==2.13.0', 'numpy>=2,<3'], 'torch_backend': 'cu129'}})
+    assert config.sky.trainer_requirements == ('torch==2.13.0', 'numpy>=2,<3')
+    assert config.sky.torch_backend == 'cu129'
+    assert make_config().sky.trainer_requirements == ()
+    assert make_config().sky.torch_backend == 'auto'

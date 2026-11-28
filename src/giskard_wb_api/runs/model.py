@@ -20,6 +20,9 @@ TERMINAL_STATES: frozenset[str] = frozenset({'stopped', 'succeeded', 'failed', '
 
 
 class ObjectRef(TypedDict):
+    # Name of the configured store holding the bucket. Set by the server when a run
+    # is defined; runs created before stores existed lack it (= the default store).
+    store: NotRequired[str]
     bucket: str
     key: str
 
@@ -29,11 +32,18 @@ class TrainerSpec(ObjectRef):
     entrypoint: str
 
 
-# Either {bucket, prefix} or {bucket, key}.
+# Either {store?, bucket, prefix} or {store?, bucket, key}.
 DatasetSpec = dict[str, str]
 
-# {format: 'json', value: {...}}, {format: 'yaml', value: '...'} or {object: ObjectRef}.
-ConfigSpec = dict[str, Any]
+# One config entry: {format: 'json', value: {...}}, {format: 'yaml', value: '...'},
+# {object: ObjectRef} or {configId: '<saved config ID>'}. A run's `config` is one entry or a list of them, applied in order.
+ConfigEntry = dict[str, Any]
+ConfigSpec = ConfigEntry | list[ConfigEntry]
+
+
+def config_entries(spec: ConfigSpec) -> list[ConfigEntry]:
+    """A run's configs as a list, in the order they are applied."""
+    return list(spec) if isinstance(spec, list) else [spec]
 
 
 class ComputeSpec(TypedDict):
@@ -103,7 +113,11 @@ class Run(TypedDict):
     trainer: TrainerSpec
     dataset: DatasetSpec
     config: ConfigSpec
+    # Supporting files placed next to the configs on the GPU node (absent = none).
+    assets: NotRequired[list[ObjectRef]]
     compute: ComputeSpec
+    # {store, bucket, prefix} of the run's outputs, and `location`: the id of the
+    # results location it is under (absent on runs created before destinations existed).
     results: dict[str, str]
     execution: Execution
     resultsListing: ResultsListing

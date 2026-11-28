@@ -61,8 +61,10 @@ class FakeSdk:
         assert task == ('task', {'name': name})
         return 'launch-req'
 
-    def queue_v2(self, refresh, skip_finished, job_ids, name_match, fields):
+    def queue_v2(self, refresh, skip_finished, all_users, job_ids, name_match, fields):
         assert 'failure_reason' in fields and 'start_at' in fields
+        # Jobs submitted under an earlier SkyPilot user identity must still be found.
+        assert all_users is True
         return 'queue-req'
 
     def cancel(self, job_ids):
@@ -80,7 +82,7 @@ def sdk(monkeypatch):
 
 def make_client(sdk, **skypilot):
     config = make_config({'skypilot': skypilot})
-    client = SdkSkyPilotClient(config.sky, [config.minio.secret_key])
+    client = SdkSkyPilotClient(config.sky, [config.store('minio').secret_key])
     client._sky = client._jobs = sdk
     return client
 

@@ -7,12 +7,17 @@ tests
 docs
 .devcontainer
 config.yaml
-config.example.yaml
+config.yaml.example
 secrets
 values.yaml
 values.yaml.example
+lambda-api.key
+scripts
 *.db
 *.md
 .git
 config.mk
 chart
+
+# Access tokens from bin/get_token.py
+token-*.jwt

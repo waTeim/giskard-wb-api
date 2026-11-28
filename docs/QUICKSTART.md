@@ -2,7 +2,7 @@
 
 This guide takes you from an empty namespace to a finished training run. You set up Keycloak and
 MinIO, build and push the image, install the Helm chart, then run a small trainer on a Lambda.ai
-GPU through the API. The [README](README.md) explains each piece in more depth.
+GPU through the API. The [README](../README.md) explains each piece in more depth.
 
 ## What you need
 
@@ -28,55 +28,46 @@ The examples use these hostnames. Replace them everywhere, in this guide and in 
 | `minio.minio.svc.cluster.local:9000` | MinIO's in-cluster S3 endpoint |
 | `ghcr.io/your-org` | Your container registry |
 
-## 1. Keycloak
+## 1. Keycloak (OIDC)
 
-The server needs a realm whose access tokens carry the API's audience and the users' realm roles.
-The settings below match the OIDC configuration in step 5. Names are only conventions; if you
-change one, change the matching server setting too.
+Keycloak signs the access tokens that callers send to the API. You need one realm and one
+confidential client in it.
 
-**Realm:** `giskard`. Its issuer, `https://auth.example.com/realms/giskard`, is `oidc.issuer`.
-The default access-token lifespan of 5 minutes is fine.
+**Realm:** `giskard`. Its issuer URL, `https://auth.example.com/realms/giskard`, goes in
+`oidc.issuer`. The server only accepts tokens signed by this realm.
 
-**Realm role:** `giskard-admin`, which is `oidc.admin_role`. Holders can see and control every
-user's runs; everyone else sees only their own. Granting it through a group such as
-`giskard-admins` keeps membership easy to manage.
-
-**Client `giskard-web`,** for the Giskard web UI:
+**Client:** create a client with client ID `giskard`:
 
 | Setting | Value |
 |---|---|
-| Client authentication | Off (public client) |
-| Authentication flow | Standard flow only (authorization code). No direct access grants or implicit flow |
-| PKCE method | `S256` (Advanced → Proof Key for Code Exchange) |
-| Valid redirect URIs | `https://giskard.example.com/*` |
-| Valid post-logout redirect URIs | `https://giskard.example.com/*` |
-| Web origins | `https://giskard.example.com`. Also list it in `server.cors_allowed_origins` |
+| Client type | OpenID Connect |
+| Client authentication | On, so requesting a token requires the client secret |
+| Authentication flow | **Standard flow**, for users signing in through the Giskard web app. **Service accounts roles**, so scripts can get a token with the client secret alone (the client credentials grant, used in step 7). Leave the other flows off |
+| Valid redirect URIs | `https://giskard.example.com/*`, the web app's sign-in callback |
+| Web origins | `https://giskard.example.com` |
 
-**Client `giskard-cli`,** for scripts and the test run in step 7:
+Keep the client secret from the **Credentials** tab. The web app's backend uses it to sign users
+in, and step 7 uses it to get a token.
 
-| Setting | Value |
-|---|---|
-| Client authentication | On (confidential client) |
-| Authentication flow | Service accounts roles only (client credentials grant) |
-| Credentials | Keep the generated client secret for step 7 |
+**Audience:** add a mapper to the client. Open **Client scopes → giskard-dedicated → Configure a
+new mapper → Audience**, set **Included Client Audience** to `giskard` and keep **Add to access
+token** on. Then set `oidc.audience` to `[giskard]`.
 
-To give scripts administrator access, assign `giskard-admin` to the client's service account
-(the **Service account roles** tab).
+What the audience is for: every application in a realm gets tokens signed by the same keys, so a
+valid signature only proves that Keycloak issued the token, not which application it was meant
+for. The `aud` claim names the intended recipients. The server accepts a token only if its `aud`
+includes `oidc.audience`, so tokens issued to other clients in the realm (for example Keycloak's
+own account console) can't be replayed against the API. Keycloak doesn't put the client in `aud`
+by default, hence the mapper. If the realm will only ever hold this one client, the check adds
+little protection, but the server still requires it.
 
-**Audience mapper, on both clients:** a mapper of type **Audience** (in the client's dedicated
-scope) with **Included Custom Audience** set to `giskard-api`, and **Add to access token** on.
-This is `oidc.audience`. Without it, Keycloak's access tokens are issued for `account` and the
-server rejects them.
-
-**Roles claim:** nothing to configure. Keycloak's default `roles` client scope puts realm roles in
-`realm_access.roles`, which is `oidc.roles_claim`. Leave that scope assigned to both clients.
+**Users:** create a user and set a password. There are no roles to assign: every authenticated
+caller can see and control every run. Each run records who created it (the token's issuer and
+`sub`).
 
 **Token type:** Keycloak's access tokens have the header `typ: JWT`, not `at+jwt`, so leave
-`oidc.require_at_jwt_type` set to `false`. The server still rejects Keycloak ID tokens, because
-their audience is the client ID and because they carry `typ: ID`.
-
-**Users:** create users with a password. To make someone an administrator, give them
-`giskard-admin`, directly or through the `giskard-admins` group.
+`oidc.require_at_jwt_type` set to `false`. The server rejects Keycloak ID tokens, which carry
+`typ: ID`.
 
 The server downloads Keycloak's signing keys from
 `https://auth.example.com/realms/giskard/.well-known/openid-configuration`, so that URL must be
@@ -144,38 +135,43 @@ Because `REGISTRY` is set, `make install` in step 6 deploys this image. You don'
 
 ```bash
 kubectl create namespace giskard
+# Make it the current context's namespace: make install (step 6) and the Lambda
+# script below use it.
+kubectl config set-context --current --namespace giskard
 
-# MinIO keys for the server (from step 2). Each key name is the config key it sets.
+# MinIO keys for the server and for training jobs (from step 2). The key names
+# are up to you; secrets.keys in step 5 says which is which.
 kubectl -n giskard create secret generic giskard-wb-api-credentials \
-  --from-literal minio.access_key=giskard-wb-api \
-  --from-literal minio.secret_key="$SERVER_SECRET" \
-  --from-literal minio.job_access_key=giskard-job \
-  --from-literal minio.job_secret_key="$JOB_SECRET"
+  --from-literal access_key=giskard-wb-api \
+  --from-literal secret_key="$SERVER_SECRET" \
+  --from-literal job_access_key=giskard-job \
+  --from-literal job_secret_key="$JOB_SECRET"
 
-# Lambda.ai API key for the bundled SkyPilot API server.
-kubectl -n giskard create secret generic lambda-credentials --from-literal api_key=<lambda-api-key>
+# Lambda.ai API key for the bundled SkyPilot API server (Secret lambda-credentials,
+# key api_key). The script reads the key from a file, stdin, or a prompt, and
+# updates the Secret if it already exists. It needs the kubernetes package:
+#   pip install -e '.[deploy]'
+bin/create_secret.py lambda --from-file lambda-api.key
 ```
 
 ## 5. values.yaml
 
 Save this as `values.yaml` in the repository root, then replace the hostnames. Settings not shown
-here keep the defaults in [`chart/values.yaml`](chart/values.yaml).
-[`values.yaml.example`](values.yaml.example) shows more of the options. `config` uses the same
-layout as [`config.example.yaml`](config.example.yaml).
+here keep the defaults in [`chart/values.yaml`](../chart/values.yaml).
+[`values.yaml.example`](../values.yaml.example) shows more of the options. `config` uses the same
+layout as [`config.yaml.example`](../config.yaml.example).
 
 ```yaml
 config:
   server:
     log_level: info
-    # The web UI's origin (the giskard-web client in Keycloak).
+    # The web app's origin, if the browser calls the API directly.
     cors_allowed_origins: [https://giskard.example.com]
 
   # Matches the Keycloak realm in step 1.
   oidc:
     issuer: https://auth.example.com/realms/giskard
-    audience: [giskard-api]
-    admin_role: giskard-admin
-    roles_claim: realm_access.roles
+    audience: [giskard]
     require_at_jwt_type: false
     # Only if the issuer URL is not reachable from inside the cluster:
     # jwks_uri: http://keycloak.keycloak.svc.cluster.local:8080/realms/giskard/protocol/openid-connect/certs
@@ -201,6 +197,12 @@ config:
 # Created in step 4; mounted as files, not environment variables.
 secrets:
   existingSecret: giskard-wb-api-credentials
+  # Config key -> key name in the Secret. Only listed keys are mounted.
+  keys:
+    minio.access_key: access_key
+    minio.secret_key: secret_key
+    minio.job_access_key: job_access_key
+    minio.job_secret_key: job_secret_key
 
 ingress:
   enabled: true
@@ -232,8 +234,9 @@ kubectl -n giskard get certificate                      # wait for READY=True
 curl https://giskard-api.example.com/healthz            # {"ok":true}
 ```
 
-`make install` uses release `giskard-wb-api`, namespace `giskard` and `values.yaml` by default;
-set `RELEASE`, `NAMESPACE` or `VALUES` in `config.mk` to change them. The first install can take
+`make install` installs release `giskard-wb-api` from `values.yaml` into the current context's
+namespace (`giskard`, set in step 4). Set `RELEASE` or `VALUES` in `config.mk` to change them, or
+add `HELM_ARGS="-n <namespace>"` for another namespace. The first install can take
 several minutes while the SkyPilot API server starts.
 
 If the server pod keeps restarting, check its log with
@@ -279,12 +282,12 @@ printf 'text,label\ngreat,1\nawful,0\n' > train.csv
 mc cp train.csv giskard/giskard-datasets/hello/train.csv
 ```
 
-**Get an access token** with the `giskard-cli` secret from step 1:
+**Get an access token** with the client secret from step 1:
 
 ```bash
 API=https://giskard-api.example.com
 TOKEN=$(curl -s https://auth.example.com/realms/giskard/protocol/openid-connect/token \
-  -d grant_type=client_credentials -d client_id=giskard-cli -d client_secret='<giskard-cli secret>' \
+  -d grant_type=client_credentials -d client_id=giskard -d client_secret='<client secret>' \
   | jq -r .access_token)
 H=(-H "authorization: Bearer $TOKEN" -H 'content-type: application/json')
 curl -s "${H[@]}" "$API/api/runs" | jq .        # an empty list means auth works
@@ -332,7 +335,7 @@ the reason. Look in `kubectl -n giskard logs deploy/giskard-wb-api` for `rejecte
 
 | Symptom | Likely cause |
 |---|---|
-| Log: `InvalidAudienceError: Audience doesn't match` | The token has no `giskard-api` in `aud`. Check the client's audience mapper |
+| Log: `InvalidAudienceError: Audience doesn't match` | The token has no `giskard` in `aud`. Check the client's audience mapper |
 | Log: `InvalidIssuerError: Invalid issuer` | `oidc.issuer` doesn't exactly match the token's `iss` (scheme, host, `/realms/giskard`, no trailing slash) |
 | Log: `OIDC discovery failed` or a JWKS URL error | The pod can't reach Keycloak. Set `oidc.jwks_uri` to an in-cluster URL |
 | `401 Token expired` | Get a new token. Keycloak's default lifetime is 5 minutes |

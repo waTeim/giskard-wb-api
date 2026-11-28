@@ -100,14 +100,11 @@ def run_paths(id):
     ]
 
 
-async def test_hides_other_users_runs_on_every_endpoint(ctx):
+async def test_requires_a_token_on_every_run_endpoint(ctx):
     id = (await ctx.client.post('/api/runs', headers=auth(), json=valid_run())).json()['id']
-    bob = auth(sub='bob')
     for method, url in run_paths(id):
-        payload = {'name': 'x'} if method == 'PATCH' else None
-        res = await ctx.client.request(method, url, headers=bob, json=payload)
-        assert res.status_code == 404, f'{method} {url}'
-    assert (await ctx.client.get('/api/runs', headers=bob)).json()['runs'] == []
+        res = await ctx.client.request(method, url)
+        assert res.status_code == 401, f'{method} {url}'
     assert ctx.sky.launches == []
 
 
@@ -116,13 +113,13 @@ async def test_identifies_owners_by_issuer_and_subject_not_subject_alone(ctx):
     assert run['owner'] == {'issuer': 'https://idp.test/realms/giskard', 'subject': 'alice'}
 
 
-async def test_lets_an_administrator_see_and_control_all_runs(ctx):
+async def test_lets_every_user_see_and_control_all_runs(ctx):
     id = (await ctx.client.post('/api/runs', headers=auth(), json=valid_run())).json()['id']
-    admin = auth(sub='root', roles=['giskard-admin'])
-    assert (await ctx.client.get(f'/api/runs/{id}', headers=admin)).status_code == 200
-    assert (await ctx.client.get('/api/runs', headers=admin)).json()['total'] == 1
-    assert (await ctx.client.get('/api/runs?mine=true', headers=admin)).json()['total'] == 0
-    assert (await ctx.client.delete(f'/api/runs/{id}', headers=admin)).status_code == 204
+    bob = auth(sub='bob')
+    assert (await ctx.client.get(f'/api/runs/{id}', headers=bob)).status_code == 200
+    assert (await ctx.client.get('/api/runs', headers=bob)).json()['total'] == 1
+    assert (await ctx.client.get('/api/runs?mine=true', headers=bob)).json()['total'] == 0
+    assert (await ctx.client.delete(f'/api/runs/{id}', headers=bob)).status_code == 204
 
 
 # --- CORS

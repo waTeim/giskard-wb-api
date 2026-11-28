@@ -30,9 +30,9 @@ BUILD_ARGS =
 # Helm CLI.
 HELM = helm
 
-# Release name and namespace (created if missing).
+# Release name. It is installed in the current kubectl context's namespace;
+# override with HELM_ARGS="-n <namespace>".
 RELEASE = giskard-wb-api
-NAMESPACE = giskard
 
 # Values file, e.g. a copy of values.yaml.example.
 VALUES = values.yaml

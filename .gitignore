@@ -3,10 +3,15 @@ __pycache__/
 *.egg-info/
 build/
 data/
-# Local config and credentials (see config.example.yaml).
+# Local config and credentials (see config.yaml.example).
 /config.yaml
 /secrets/
 /values.yaml
+/lambda-api.key
 *.db
 config.mk
 chart/charts/
+/*.env
+
+# Access tokens from bin/get_token.py
+token-*.jwt

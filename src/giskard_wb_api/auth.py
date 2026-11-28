@@ -38,7 +38,6 @@ class Principal:
     subject: str
     name: str | None
     scopes: tuple[str, ...]
-    is_admin: bool
 
 
 class AuthError(Exception):
@@ -113,15 +112,6 @@ def remote_key_source(config: OidcConfig) -> JwksKeySource:
     return JwksKeySource(lambda: _get_json(jwks_uri))
 
 
-def _claim_at(payload: dict[str, Any], path: str) -> Any:
-    value: Any = payload
-    for part in path.split('.'):
-        if not isinstance(value, dict):
-            return None
-        value = value.get(part)
-    return value
-
-
 def _scopes_of(payload: dict[str, Any]) -> tuple[str, ...]:
     scope = payload.get('scope', payload.get('scp'))
     if isinstance(scope, str):
@@ -182,13 +172,8 @@ class Authenticator:
         if config.required_scope and config.required_scope not in scopes:
             raise AuthError(403, f'Missing required scope {config.required_scope}')
 
-        roles = _claim_at(payload, config.roles_claim)
-        is_admin = (config.admin_scope is not None and config.admin_scope in scopes) or (
-            config.admin_role is not None and isinstance(roles, list) and config.admin_role in roles
-        )
-
         name = next(
             (v for v in (payload.get('preferred_username'), payload.get('email'), payload.get('name')) if isinstance(v, str)),
             None,
         )
-        return Principal(payload['iss'], payload['sub'], name, scopes, is_admin)
+        return Principal(payload['iss'], payload['sub'], name, scopes)

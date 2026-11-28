@@ -1,5 +1,5 @@
 """Run lifecycle: CRUD, authorization, SkyPilot submission/cancellation, status
-reconciliation and MinIO result collection.
+reconciliation and result collection from object storage.
 
 Long operations (job submission, cancellation, result listing) run as
 background tasks so the HTTP calls return promptly; their outcome is recorded
@@ -18,13 +18,14 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..auth import Principal
+from ..configs.store import ConfigStore
 from ..config import Config, StorageLocation
 from ..errors import ApiError, not_found
 from ..skypilot.client import SkyJob, SkyPilotClient
-from ..skypilot.task import build_task, job_name, run_paths
+from ..skypilot.task import build_task, job_name, paths_of, run_paths
 from ..storage import ObjectStorage
 from ..timeutil import from_epoch, iso, now, parse
-from .model import ACTIVE_STATES, TERMINAL_STATES, ObjectRef, Run, RunState, is_active
+from .model import ACTIVE_STATES, TERMINAL_STATES, ObjectRef, Run, RunState, config_entries, is_active
 from .store import RunStore
 
 MAX_RESULT_OBJECTS = 10_000
@@ -36,8 +37,29 @@ STATUS_FRESH_SECONDS = 5
 log = logging.getLogger(__name__)
 
 
-def _within(loc: StorageLocation, bucket: str, key_or_prefix: str) -> bool:
-    return loc.bucket == bucket and key_or_prefix.startswith(loc.prefix)
+def _within(loc: StorageLocation, store: str | None, bucket: str, key_or_prefix: str) -> bool:
+    return (store is None or loc.store == store) and loc.bucket == bucket and key_or_prefix.startswith(loc.prefix)
+
+
+def _resolve_store(
+    what: str, ref: dict[str, Any], key_or_prefix: str, locations: tuple[StorageLocation, ...], problems: list[str]
+) -> None:
+    """Sets `ref['store']` to the store of the approved location that `ref` falls in.
+
+    A reference without a store may match locations in only one store; otherwise
+    the caller has to say which store it means.
+    """
+    matches = {loc.store for loc in locations if _within(loc, ref.get('store'), ref['bucket'], key_or_prefix)}
+    if not matches:
+        problems.append(f'{what} is not in an approved storage location')
+    elif len(matches) > 1:
+        problems.append(f'{what} matches approved locations in several stores ({", ".join(sorted(matches))}); set store')
+    else:
+        ref['store'] = matches.pop()
+
+
+def _where(ref: dict[str, Any], key_or_prefix: str) -> str:
+    return f'{ref["store"]}:{ref["bucket"]}/{key_or_prefix}'
 
 
 def _message(err: BaseException) -> str:
@@ -73,13 +95,27 @@ def map_sky_status(run: Run, status: str | None) -> RunState | None:
 
 
 class RunService:
-    def __init__(self, config: Config, store: RunStore, storage: ObjectStorage, sky: SkyPilotClient):
+    def __init__(
+        self, config: Config, store: RunStore, storage: ObjectStorage, sky: SkyPilotClient, configs: ConfigStore
+    ):
         self._config = config
         self._store = store
+        self._configs = configs
         self._storage = storage
         self._sky = sky
         # Background work in flight, keyed by `<kind>:<run_id>`, so it is never duplicated.
         self._in_flight: dict[str, asyncio.Task[None]] = {}
+
+    @property
+    def storage(self) -> ObjectStorage:
+        return self._storage
+
+    def _ref_store(self, ref: dict[str, Any]) -> str:
+        """The store of an object reference; runs created before stores existed have none."""
+        return ref.get('store') or self._config.default_store
+
+    def _results_store(self, run: Run) -> str:
+        return self._ref_store(run['results'])
 
     async def idle(self) -> None:
         """Returns when all background work started so far has settled (used by tests and shutdown)."""
@@ -88,20 +124,17 @@ class RunService:
 
     # ---------------------------------------------------------------- access
 
-    @staticmethod
-    def _can_access(principal: Principal, run: Run) -> bool:
-        owner = run['owner']
-        return principal.is_admin or (owner['issuer'] == principal.issuer and owner['subject'] == principal.subject)
+    # Every authenticated caller may see and control every run (there are no
+    # roles); the owner is recorded for display and for `mine=true`.
 
     def get(self, principal: Principal, id: str) -> Run:
-        """Returns the run if the caller may access it; otherwise 404 (existence is not disclosed)."""
         run = self._store.get(id)
-        if not run or not self._can_access(principal, run):
+        if not run:
             raise not_found()
         return run
 
     def list(self, principal: Principal, limit: int, offset: int, mine: bool = False) -> tuple[list[Run], int]:
-        owner = (principal.issuer, principal.subject) if not principal.is_admin or mine else None
+        owner = (principal.issuer, principal.subject) if mine else None
         return self._store.list(owner, limit, offset)
 
     # ------------------------------------------------------------ definitions
@@ -114,6 +147,9 @@ class RunService:
         compute = inputs.get('compute')
         cfg = self._config
 
+        if 'destination' in inputs and not cfg.results_location(inputs['destination']):
+            choices = ', '.join(loc.id for loc in cfg.results_locations)
+            problems.append(f'destination must be one of: {choices}')
         if compute:
             gpu = next((g for g in cfg.gpus if g.type == compute['gpuType']), None)
             if not gpu:
@@ -122,36 +158,49 @@ class RunService:
                 problems.append(f'compute.gpuCount for {gpu.type} must be one of: {", ".join(map(str, gpu.counts))}')
             if compute.get('maxRuntimeMinutes', 0) > cfg.max_runtime_minutes:
                 problems.append(f'compute.maxRuntimeMinutes must be at most {cfg.max_runtime_minutes}')
-        if trainer and not any(_within(loc, trainer['bucket'], trainer['key']) for loc in cfg.allowed_trainer_locations):
-            problems.append('trainer is not in an approved MinIO location')
+        # Resolving records each reference's store on `inputs`, so it is saved with the run.
+        if trainer:
+            _resolve_store('trainer', trainer, trainer['key'], cfg.allowed_trainer_locations, problems)
         dataset_path = (dataset.get('key') if 'key' in dataset else dataset['prefix']) if dataset else ''
-        if dataset and not any(_within(loc, dataset['bucket'], dataset_path) for loc in cfg.allowed_dataset_locations):
-            problems.append('dataset is not in an approved MinIO location')
-        config_object: ObjectRef | None = config.get('object') if config else None
-        if config_object and not any(
-            _within(loc, config_object['bucket'], config_object['key']) for loc in cfg.allowed_config_locations
-        ):
-            problems.append('config.object is not in an approved MinIO location')
+        if dataset:
+            _resolve_store('dataset', dataset, dataset_path, cfg.allowed_dataset_locations, problems)
+        # (field name, object) for each referenced config: `config.object`, or `config[i].object`.
+        entries = config_entries(config) if config else []
+        config_objects: list[tuple[str, ObjectRef]] = [
+            ('config.object' if not isinstance(config, list) else f'config[{i}].object', e['object'])
+            for i, e in enumerate(entries)
+            if 'object' in e
+        ]
+        # Assets live where configs may live.
+        config_objects += [(f'assets[{i}]', ref) for i, ref in enumerate(inputs.get('assets') or [])]
+        for what, ref in config_objects:
+            _resolve_store(what, ref, ref['key'], cfg.allowed_config_locations, problems)  # type: ignore[arg-type]
+        for i, entry in enumerate(entries):
+            if 'configId' in entry and not self._configs.get(entry['configId']):
+                what = 'config' if not isinstance(config, list) else f'config[{i}]'
+                problems.append(f'{what}.configId: saved config {entry["configId"]} does not exist')
         if problems:
             raise ApiError(422, 'invalid_run', 'Run definition rejected', problems)
 
         # Existence checks only after the locations are known to be approved.
         try:
-            if trainer and not await self._storage.object_exists(trainer['bucket'], trainer['key']):
-                problems.append(f'trainer object {trainer["bucket"]}/{trainer["key"]} does not exist')
+            if trainer and not await self._storage.object_exists(trainer['store'], trainer['bucket'], trainer['key']):
+                problems.append(f'trainer object {_where(trainer, trainer["key"])} does not exist')
             if dataset:
                 exists = (
-                    await self._storage.object_exists(dataset['bucket'], dataset['key'])
+                    await self._storage.object_exists(dataset['store'], dataset['bucket'], dataset['key'])
                     if 'key' in dataset
-                    else await self._storage.prefix_has_objects(dataset['bucket'], dataset['prefix'])
+                    else await self._storage.prefix_has_objects(dataset['store'], dataset['bucket'], dataset['prefix'])
                 )
                 if not exists:
-                    problems.append(f'dataset {dataset["bucket"]}/{dataset_path} has no objects')
-            if config_object and not await self._storage.object_exists(config_object['bucket'], config_object['key']):
-                problems.append(f'config object {config_object["bucket"]}/{config_object["key"]} does not exist')
+                    problems.append(f'dataset {_where(dataset, dataset_path)} has no objects')
+            for what, ref in config_objects:
+                if not await self._storage.object_exists(ref['store'], ref['bucket'], ref['key']):  # type: ignore[typeddict-item]
+                    kind = 'asset' if what.startswith('assets') else 'config object'
+                    problems.append(f'{kind} {_where(ref, ref["key"])} does not exist')  # type: ignore[arg-type]
         except Exception:
-            log.exception('MinIO check failed')
-            raise ApiError(502, 'storage_unavailable', 'Could not verify inputs in MinIO') from None
+            log.exception('storage check failed')
+            raise ApiError(502, 'storage_unavailable', 'Could not verify inputs in storage') from None
         if problems:
             raise ApiError(422, 'invalid_run', 'Run definition rejected', problems)
 
@@ -171,19 +220,35 @@ class RunService:
             'trainer': inputs['trainer'],
             'dataset': inputs['dataset'],
             'config': inputs['config'],
+            **({'assets': inputs['assets']} if inputs.get('assets') else {}),
             'compute': inputs['compute'],
-            'results': {'bucket': self._config.results.bucket, 'prefix': run_paths(self._config, id).outputs_prefix},
+            'results': self._results_at(inputs.get('destination'), id),
             'execution': {'state': 'draft'},
             'resultsListing': {'collecting': False, 'objects': [], 'truncated': False},
         }
         self._store.insert(run)
         return run
 
+    def _results_at(self, destination: str | None, id: str) -> dict[str, str]:
+        """The `results` of run `id` under a (validated) destination, or the default one."""
+        loc = self._config.results_location(destination)
+        assert loc is not None
+        return {
+            'location': loc.id,
+            'store': loc.store,
+            'bucket': loc.bucket,
+            'prefix': run_paths(loc.prefix, id).outputs_prefix,
+        }
+
     async def update(self, principal: Principal, id: str, patch: dict[str, Any]) -> Run:
         before = self.get(principal, id)
         if before['execution']['state'] != 'draft':
             raise ApiError(409, 'run_not_editable', f'Run inputs cannot be changed in state {before["execution"]["state"]}')
         await self._validate_inputs(patch)
+        if 'destination' in patch:
+            destination = patch['destination']
+            patch = {k: v for k, v in patch.items() if k != 'destination'}
+            patch['results'] = self._results_at(destination, id)
         conflict: list[str] = []
 
         def apply(run: Run) -> Run | None:
@@ -222,7 +287,7 @@ class RunService:
         if run['execution']['state'] != 'draft':
             return run
 
-        # Inputs may have been removed from MinIO since the run was defined.
+        # Inputs may have been removed from storage since the run was defined.
         await self._validate_inputs(run)  # type: ignore[arg-type]
 
         transitioned = False
@@ -231,6 +296,12 @@ class RunService:
             nonlocal transitioned
             if r['execution']['state'] != 'draft':
                 return None
+            # Lock the saved configs in this transaction: once the run has left draft,
+            # they can never change. A config deleted since validation aborts the start.
+            saved = [e['configId'] for e in config_entries(r['config']) if 'configId' in e]
+            if missing := self._configs.lock_for_run(saved, r['id']):
+                details = [f'saved config {id} does not exist' for id in missing]
+                raise ApiError(422, 'invalid_run', 'Run definition rejected', details)
             transitioned = True
             r['execution'] = {
                 'state': 'submitting',
@@ -250,30 +321,44 @@ class RunService:
         run = self._store.get(id)
         if not run or run['execution']['state'] != 'submitting':
             return
-        paths = run_paths(self._config, id)
+        paths = paths_of(run)
 
-        config = run['config']
+        entries = config_entries(run['config'])
+        config_objects: list[ObjectRef] = []
         try:
-            if 'object' in config:
-                config_object: ObjectRef = config['object']
-            else:
+            for i, config in enumerate(entries, 1):
+                if 'object' in config:
+                    config_objects.append({**config['object'], 'store': self._ref_store(config['object'])})
+                    continue
+                if 'configId' in config:
+                    # Locked at start, so this is exactly the content the run was started with.
+                    saved = self._configs.get(config['configId'])
+                    if not saved:
+                        raise RuntimeError(f'saved config {config["configId"]} not found')
+                    config = {'format': saved['format'], 'value': saved['value']}
+                # Inline config is uploaded next to the run's outputs for the job to download.
                 is_json = config['format'] == 'json'
                 body = json.dumps(config['value'], indent=2, ensure_ascii=False) if is_json else config['value']
-                config_object = {
-                    'bucket': self._config.results.bucket,
-                    'key': f'{paths.inputs_prefix}config.{"json" if is_json else "yaml"}',
+                stem = 'config' if len(entries) == 1 else f'config-{i}'
+                staged: ObjectRef = {
+                    'store': self._results_store(run),
+                    'bucket': run['results']['bucket'],
+                    'key': f'{paths.inputs_prefix}{stem}.{"json" if is_json else "yaml"}',
                 }
                 await self._storage.put_object(
-                    config_object['bucket'],
-                    config_object['key'],
+                    staged['store'],
+                    staged['bucket'],
+                    staged['key'],
                     body,
                     'application/json' if is_json else 'application/yaml',
                 )
+                config_objects.append(staged)
         except Exception as err:
-            self._fail(id, f'Could not stage training config in MinIO: {_message(err)}')
+            self._fail(id, f'Could not stage training config in storage: {_message(err)}')
             return
 
-        name, task = build_task(self._config, run, config_object)
+        assets = [{**a, 'store': self._ref_store(a)} for a in run.get('assets', [])]
+        name, task = build_task(self._config, run, config_objects, assets)
         try:
             request_id = await self._sky.launch(name, task)
         except Exception as err:
@@ -349,7 +434,11 @@ class RunService:
             raise ApiError(409, 'invalid_state', f'Cannot stop a run in state {state}')
         try:
             await self._storage.put_object(
-                self._config.results.bucket, run_paths(self._config, id).stop_marker_key, now(), 'text/plain'
+                self._results_store(run),
+                run['results']['bucket'],
+                paths_of(run).stop_marker_key,
+                now(),
+                'text/plain',
             )
         except Exception:
             log.exception('writing stop marker failed for run %s', id)
@@ -581,9 +670,9 @@ class RunService:
         run = self._store.get(id)
         if not run:
             return
-        bucket, prefix = run['results']['bucket'], run['results']['prefix']
+        store, bucket, prefix = self._results_store(run), run['results']['bucket'], run['results']['prefix']
         try:
-            listing = await self._storage.list(bucket, prefix, MAX_RESULT_OBJECTS)
+            listing = await self._storage.list(store, bucket, prefix, MAX_RESULT_OBJECTS)
         except Exception as err:
             log.exception('collecting results failed for run %s', id)
 
@@ -619,12 +708,13 @@ class RunService:
 
     def results(self, principal: Principal, id: str) -> dict[str, Any]:
         run = self.get(principal, id)
-        bucket, prefix = run['results']['bucket'], run['results']['prefix']
+        store, bucket, prefix = self._results_store(run), run['results']['bucket'], run['results']['prefix']
         ttl = self._config.presign_ttl_seconds
         expires_at = from_epoch(time.time() + ttl)
         listing = run['resultsListing']
         return {
             'runId': id,
+            'store': store,
             'bucket': bucket,
             'prefix': prefix,
             'collecting': listing['collecting'],
@@ -632,7 +722,7 @@ class RunService:
             'truncated': listing['truncated'],
             'error': listing.get('error'),
             'objects': [
-                {**o, 'url': self._storage.presign_get(bucket, o['key'], ttl), 'expiresAt': expires_at}
+                {**o, 'url': self._storage.presign_get(store, bucket, o['key'], ttl), 'expiresAt': expires_at}
                 for o in listing['objects']
                 if o['key'].startswith(prefix)
             ],
