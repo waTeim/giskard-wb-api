@@ -1,35 +1,248 @@
-# Why an A100 trains the t40 JEPA model slower than an A10
+# t40 JEPA training performance: baseline and history
 
-giskard-trainer 0.3.2 · t40 JEPA brancher · Lambda.ai · 2026-11-24
+**Baseline:** giskard-trainer 0.6.0 · t40 JEPA brancher · Lambda.ai · 2026-11-29
 
-An A100 (40 GB) has several times the compute of an A10. On this model it took 1.3× as long per
-epoch and cost twice as much per epoch. This note sets out what was measured, what that rules out,
-the likeliest explanations, and changes to the trainer that could make larger GPUs pay off. It is
-meant as the brief for reading the trainer code.
+This is the reference for future performance work on the trainer and the workbench. The
+[baseline](#baseline-trainer-060-2026-11-29) section is current. The [history](#history-trainer-03x04x-2026-11-24-25)
+section keeps the November 0.3.x/0.4.0 measurements that led to the 0.5.0 and 0.6.0 fixes; its
+conclusions about GPU choice and batch size no longer hold.
 
-Evidence labels: **[measured]** from job logs · **[inferred]** follows from the measurements ·
-**[conjecture]** plausible, needs checking in the code or a profile.
+Evidence labels: **[measured]** from job logs or run outputs · **[inferred]** follows from the
+measurements · **[conjecture]** plausible, needs checking.
 
 ## Summary
 
-- **[measured]** An ordinary training step takes 0.27 s on the A10 and 0.36 s on the A100. The H100 is
-  no better (0.35 s). The A6000 is slowest (0.43 s).
-- **[inferred]** The step is not limited by GPU arithmetic. If it were, the A100 and H100 would be
-  several times faster than the A10, not 30% slower.
-- **[measured, profile]** The step is host-bound: the GPU is busy for about 30% of it. There are about
-  19,000 kernel launches per step. Most come from the GRU running one time step at a time, because
-  `clean_context_representation` disables cuDNN on every step (see "Profiler results"). The A100 node
-  is slower per launch (6.0 vs 4.3 µs) and ran at its 1,095 MHz application clock.
-- **[conjecture]** Removing launch and sync overhead (CUDA graphs or `torch.compile`), keeping data on
-  the GPU, and raising the batch size are the changes most likely to make larger GPUs worthwhile. A
-  profile of ~50 steps on each GPU type would confirm the cause before any code changes.
+- **[measured]** An ordinary epoch on an A10 at batch 256 takes **~115 s** of trainer `time=`, down
+  from 491 s on 0.3.1 (4.3×). The 0.5.0 cuDNN fix (`clean_forward_mode`) did most of that. 0.6.0's
+  GPU K-means cut the K-means selection in a prototype refresh from 132 s to **2.6–5.5 s**, so the whole
+  refresh now takes 13–18 s.
+- **[measured]** **Batch 1024 is no longer faster.** It does 4× fewer steps per epoch but takes about
+  the same time on both GPUs. With the learning rate unchanged, it also ends 4 epochs at more than
+  twice the `val_align` (0.076–0.079 vs 0.031, where lower is better).
+- **[measured]** **The A100 is no faster than the A10** (about 10% slower at batch 256, 3% faster at
+  1024) and costs 1.54× as much per hour. **The A10 at batch 256 is the configuration to use** and the
+  baseline for comparisons.
+- **[measured]** Only half of the trainer's own time is in `time=`. The brancher took 708 s, of which
+  344 s were the three training epochs' `time=`. The other ~364 s are validation, diagnostics,
+  checkpoints, the freeze epoch and the export. They aren't broken down, and they are now the largest
+  unexplained cost.
+- **[measured]** Data movement is ~6 min per run. 44.6 GB comes down and 46.2 GB goes back up, at
+  ~1.7–2.9 Gbit/s. The upload is almost all the input dataset, re-uploaded because the trainer
+  writes into the dataset directory.
 
-## Profiler results (2026-11-24, trainer 0.4.0)
+## Baseline (trainer 0.6.0, 2026-11-29)
 
-`torch.profiler` (CPU + CUDA, no stacks) over 40 ordinary JEPA steps from optimizer step 305, one
-run per GPU (A10 `8049e933`, A100 `4e66b2f9`). The profiler roughly doubles host time per step, so
-compare the two columns with each other, and the unprofiled times with the benchmark. All
+### Setup
+
+Four runs of the same job. They used wheel `giskard_trainer-0.6.0`, the t40 dataset
+`r2:giskard-datasets/t40-823fc8d5/`, and the configs `path-config-40c.yaml` + `short-train.yaml`,
+with `bench/batch-1024.yaml` (`branches.jepa.batch_size: 1024`) for the batch-1024 runs. They all ran
+Python 3.12.16, NumPy 2.5.5 and PyTorch 2.13.0+cu129 (driver 570, selected by `uv --torch-backend
+auto`), on one GPU, with `refresh_kmeans.device: auto`, which resolves to `cuda`.
+
+| GPU | Host CPU | $/h |
+|---|---|---:|
+| A10 24 GB | Intel Xeon Platinum 8358 ×30 | 1.29 |
+| A100 SXM4 40 GB | AMD EPYC 7J13 ×30 | 1.99 |
+
+`short-train.yaml` runs 4 JEPA epochs:
+- **Epochs 1, 2 and 4** train, at 1,288 steps per epoch for batch 256 or 322 for batch 1024.
+- **Epoch 3 does no optimizer steps.** It refreshes the prototypes, compares the fit with epoch 2's
+  and freezes the targets. It logs no `time=`.
+- Prototypes refresh every epoch here (`refresh_frequency: 1`); production refreshes every 5.
+
+The training data held in memory is about 11 GB: 329,671 training and 174,718 validation windows of
+135 × 41. This is the stage A and B caches (4.9 + 6.4 GB) and will grow with the dataset.
+
+### Per-epoch results
+
+All values are **[measured]** from the trainer's log lines. "Epoch N" is the trainer's `time=` for
+that epoch. Epoch 2's time includes the first refresh; the second refresh is in epoch 3.
+
+| Run | GPU | Batch | Epoch 1 | Epoch 2 | Epoch 4 | `val_align` epochs 1 → 4 | top-1 / balanced, epoch 4 | $/epoch (epoch 4) |
+|---|---|---:|---:|---:|---:|---|---|---:|
+| `77235651` | **A10** | **256** | 96.7 s | 132.3 s | **114.8 s** | 0.0526 → **0.0311** | 0.428 / 0.428 | **$0.041** |
+| `67dd6e18` | A10 | 1024 | 102.3 s | 128.8 s | 113.2 s | 0.1540 → 0.0763 | 0.436 / 0.382 | $0.041 |
+| `f0d2ea7c` | A100 | 256 | 105.6 s | 143.7 s | 126.9 s | 0.0531 → **0.0307** | 0.435 / 0.440 | $0.070 |
+| `b650e0c0` | A100 | 1024 | 98.5 s | 125.2 s | 109.9 s | 0.1565 → 0.0792 | 0.432 / 0.374 | $0.061 |
+
+For comparison, the A10 at batch 256 on 0.5.0 (`b0ff84a7`) took 95.1 s, 257 s and 113 s for epochs
+1, 2 and 4. Its epoch 1 loss was 0.2434 and `val_align` 0.0526, so 0.6.0 changed only the refresh.
+
+### Prototype refresh
+
+| Run | Refresh | K-means selection | Candidates / Lloyd iterations | Rest of refresh | Total |
+|---|---|---:|---|---:|---:|
+| `77235651` A10 b256 | epoch 2 / 3 | 5.41 s / 2.79 s | 20 / 689 · 21 / 585 | 12.95 s / 12.74 s | 18.4 s / 15.5 s |
+| `67dd6e18` A10 b1024 | epoch 2 / 3 | 5.37 s / 3.10 s | 20 / 669 · 21 / 649 | 11.18 s / 11.43 s | 16.5 s / 14.5 s |
+| `f0d2ea7c` A100 b256 | epoch 2 / 3 | 5.48 s / 2.57 s | 20 / 649 · 21 / 576 | 11.40 s / 11.83 s | 16.9 s / 14.4 s |
+| `b650e0c0` A100 b1024 | epoch 2 / 3 | 5.29 s / 2.77 s | 20 / 774 · 21 / 774 | 10.13 s / 10.43 s | 15.4 s / 13.2 s |
+
+The 0.5.0 baseline was 132 s and 113 s of selection, with ~20 s of the rest of the refresh.
+
+- **Exact results.** `77235651` reproduced `b0ff84a7` bit for bit: the same selected candidate,
+  family and reason, the same Hungarian mapping, and identical assignment and centroid hashes and
+  iteration counts for all 20 and 21 candidates. The CPU fallback replayed both saved refreshes the
+  same way in 10.7 s and 9.2 s (`train/replay_jepa_refresh.py`).
+- **Breakdown of `77235651`'s first refresh** (`timing_sec`):
+  - seeding 2.29 s (K-means++ on the CPU, kept there for exact results)
+  - initial candidate runs 4.15 s
+  - continuation 0.26 s
+  - pairwise and family analysis 1.0 s
+  - of the rest of the refresh: checkpoints 2.64 s, reports and images 0.6 s, embedding 0.3 s
+- **[inferred]** The first refresh's extra ~1.7 s in the initial runs is the Triton kernels
+  compiling on first use. Later refreshes take ~2.6–3.1 s.
+- **[measured]** About 9 s of each refresh's "rest" isn't covered by the breakdown.
+
+### Whole run
+
+| Run | Queued (submit → running) | Running (to finished) | Dataset download | Brancher (`total_brancher_sec`) | of which epoch `time=` | Upload |
+|---|---:|---:|---:|---:|---:|---:|
+| `77235651` A10 b256 | 321 s | 1,522 s | 213 s | 708 s | 344 s | 147 s |
+| `67dd6e18` A10 b1024 | 261 s | 1,458 s | 142 s | 704 s | 344 s | 152 s |
+| `f0d2ea7c` A100 b256 | 264 s | 1,476 s | 131 s | 741 s | 376 s | 154 s |
+| `b650e0c0` A100 b1024 | 272 s | 1,408 s | 125 s | 697 s | 334 s | 154 s |
+
+The times come from the workbench timestamps, the `[giskard]` download/upload lines and
+`runs/p40c_phased_smoke/branch/stage_timing.json`.
+
+**[inferred]** About 450 s of each running phase is in none of these columns: trainer start-up,
+loading about 11 GB of caches (`context_full_lob_read_sec` is only 19 s of it), and work after the
+brancher.
+
+#### Data movement
+
+- **[measured]** The download is 21 objects, 44.6 GB, at 1.7–2.9 Gbit/s.
+- **[inferred]** This run's log reports cache hits only on `stage_a` (4.9 GB), `stage_b` (6.4 GB)
+  and the small v8 source/target caches. The `stage_b_v8`, `stage_b_v9` and `*.temporal.f32` caches
+  (~28 GB) are downloaded but not referenced by this config.
+- **[measured]** The upload is 200 objects, 46.2 GB, about 150 s. Only ~1.5 GB of it is new output:
+  checkpoints, reports and metrics. The rest is the dataset, uploaded back because the trainer writes
+  into the dataset directory, which is uploaded whole.
+
+### 200-epoch estimate (A10, batch 256)
+
+| Item | Low | High |
+|---|---:|---:|
+| Training epochs (200 × 115 s `time=`) | 6.4 h | 6.4 h |
+| Refreshes (40 at every 5 epochs × ~16 s) | 0.2 h | 0.2 h |
+| Per-epoch work outside `time=` | none | 200 × ~113 s = 6.3 h |
+| Queue, setup, download, upload, start-up | 0.4 h | 0.4 h |
+| **Total** | **~7 h ($9)** | **~13 h ($17)** |
+
+The high column assumes all ~339 s of non-`time=` brancher work in this run recurs for each of the 3
+training epochs: 364 s, less 25 s of data reads. The low column assumes none of it does.
+
+**[conjecture]** The truth is in between. Part of it is clearly one-off: the freeze epoch, the Phase C
+candidate evaluation and the export. A per-epoch wall time narrows this range (see
+[next steps](#next-steps)). Set `compute.maxRuntimeMinutes` to the high figure plus margin, about
+900, until it is measured.
+
+### What this shows
+
+1. **Steps are no longer host-bound in the old way.** **[inferred]**
+   - At batch 256, ~1,288 steps fit in ~115 s, about 89 ms per step averaged over ordinary and
+     scheduled steps. The 0.5.0 run measured 50 ms ordinary and 170 ms scheduled.
+   - At batch 1024 an epoch takes the same time with 4× fewer steps, so a step's cost is now roughly
+     proportional to its rows. A bigger batch no longer spreads a fixed cost.
+   - The 0.4.0 fit was 155 ms + 0.47 ms/row on the A10. The fixed part has mostly gone; the per-row
+     part, the SAG graph's per-row loop being the main 0.4.0 suspect, is what's left.
+2. **The A10 remains the right GPU.** **[measured]** The A100 matches the A10 to within ±10% at
+   either batch, so it costs 50–70% more per epoch. **[inferred]** Neither GPU is compute-bound, and
+   the A100's slower host CPU still shows at batch 256.
+3. **Batch 1024 changes training, not speed.** **[measured]** At the same learning rate it converges
+   more slowly per epoch (`val_align` 0.076 vs 0.031 after 4 epochs) and gives lower balanced
+   accuracy (0.38 vs 0.43). Larger batches are worth revisiting only after the per-row cost is
+   reduced, and only with learning-rate scaling, which is the model owner's call.
+4. **The next big cost is outside `time=`.** **[measured]** Up to half of the brancher's 708 s isn't
+   training steps. In 0.4.0 the end-of-epoch pause was 150–190 s. **[inferred]** It must now be under
+   ~100 s, since the brancher total bounds it, but it isn't measured on its own.
+
+### Next steps
+
+Ranked by expected value. Each should be measured against the A10 batch-256 rows above.
+
+| # | Change | Owner | Expected effect |
+|---|---|---|---|
+| 1 | **Log wall time per epoch**, including end-of-epoch validation, diagnostics and checkpoints (e.g. `epoch_wall_s` next to `time=`), and break down the ~9 s unexplained per refresh | Trainer | Narrows the 7–13 h estimate. Shows whether validation or checkpointing is the next target |
+| 2 | Upload only the trainer's outputs, not the dataset directory | Workbench, with a trainer flag or output dir | ~44 GB and ~2.5 min less per run. Grows with the dataset |
+| 3 | Download only the caches a config uses | Workbench (dataset prefix or manifest), or trainer reports what it needs | **[inferred]** ~28 GB and ~1.5 min less per run |
+| 4 | Shrink the refresh checkpoints (115–156 MB each for a <1 MB model; they carry the full embedding arrays) | Trainer | Fewer GB written and uploaded per refresh; matters at 40 refreshes per run |
+| 5 | Profile one ordinary step at batch 256 on 0.6.0 (`torch.profiler`, export the trace and analyse it offline) | Either | Shows what the per-row cost is now: SAG, augmentation or data gathering |
+| 6 | Vectorise SAG and do batch gathering and augmentation on the GPU, then CUDA graphs / `torch.compile` | Trainer | **[conjecture]** The remaining route to faster steps and to larger batches paying off |
+| 7 | Move K-means++ seeding to the GPU | Trainer, model owner decides | Saves ~2.3 s per refresh (~1.5 min per run); gives up exact equality with the CPU path. Low priority |
+
+### Reproducing the baseline
+
+Create the run with `POST /api/runs` (body below), then start it with `POST /api/runs/:id/start`.
+For batch 1024, append `{"object": {"store": "minio", "bucket": "giskard-artifacts", "key":
+"configs/bench/batch-1024.yaml"}}` to `config`. For the A100, set `"gpuType": "A100"`.
+
+```json
+{
+  "name": "bench A10 trainer 0.6.0 (t40, short-train, b256)",
+  "trainer": {"store": "minio", "bucket": "giskard-artifacts",
+              "key": "wheels/giskard-trainer/giskard_trainer-0.6.0-py3-none-any.whl",
+              "entrypoint": "giskard_trainer"},
+  "dataset": {"store": "r2", "bucket": "giskard-datasets", "prefix": "t40-823fc8d5/"},
+  "config": [
+    {"object": {"store": "minio", "bucket": "giskard-artifacts", "key": "configs/path-config-40c.yaml"}},
+    {"object": {"store": "minio", "bucket": "giskard-artifacts", "key": "configs/short-train.yaml"}}
+  ],
+  "assets": [{"store": "minio", "bucket": "giskard-artifacts", "key": "configs/regime-map-40a.json"}],
+  "compute": {"gpuType": "A10", "gpuCount": 1, "maxRuntimeMinutes": 60}
+}
+```
+
+What to record:
+- The `[jepa-trainer] epoch=` lines, i.e. `time=`, `val_align` and top-1/balanced.
+- The `[refresh]` lines.
+- `stage_timing.json`.
+- The `[giskard] downloaded`/`uploaded` lines.
+- The run's `startedAt`/`finishedAt`.
+
+To check that a trainer change leaves the refresh untouched, replay the saved pre-refresh
+checkpoints of a baseline run with `python -m train.replay_jepa_refresh --device cuda|cpu
+jepa.pre_refresh_epoch_000{2,3}.ckpt`.
+
+### Gaps in the baseline
+
+- One run per configuration. Lambda nodes of one type can differ in host CPU, and download speed
+  varied 1.7–2.9 Gbit/s between runs.
+- The 4-epoch config has 3 training epochs and refreshes every epoch. A production run's phases,
+  evaluation frequency and checkpoint count differ.
+- Peak GPU memory wasn't captured. On 0.4.0 it was 1.4 GB at batch 256 and 4.8 GB at batch 1024.
+- Per-step timing (ordinary vs scheduled) wasn't captured for 0.6.0. The 0.5.0 figures were 50 ms
+  and 170 ms on the A10.
+
+---
+
+## History (trainer 0.3.x–0.4.0, 2026-11-24/25)
+
+These measurements led to the cuDNN fix in 0.5.0 and the GPU refresh in 0.6.0. Absolute times are
+superseded. The A100's and the larger batches' poor showing here was due to host overhead that
+0.5.0 removed.
+
+### Four GPUs (trainer 0.3.1/0.3.2)
+
+Same job and configs as the baseline, on Python 3.12.16, NumPy 2.5.5 and PyTorch 2.13.0+cu129. All
 **[measured]**:
+
+| GPU | Host CPU (vCPUs) | Ordinary step | VAMP2 step | Epoch 1 | Epoch 2 | Epoch 4 | $/h | $/epoch |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **A10 24 GB** | Intel Xeon Platinum 8358 (×30) | **0.268 s** | **1.79 s** | **436 s** | **616 s** | **491 s** | 1.29 | **0.16** |
+| H100 PCIe 80 GB | Intel Xeon Platinum 8480+ (×26) | 0.347 s | 2.50 s | 569 s | 751 s | 636 s | 3.79 | 0.60 |
+| A100 SXM4 40 GB | AMD EPYC 7J13 (×30) | 0.362 s | 2.44 s | 581 s | 764 s | 638 s | 1.99 | 0.32 |
+| RTX A6000 48 GB | AMD EPYC Rome (×14) | 0.433 s | 2.99 s | 704 s | 913 s | 764 s | 1.09 | 0.21 |
+
+Runs: A10 `fff5ae17`, A100 `4f8424d2`, H100 `fccf49a3`, A6000 `0c62ee55`. **[inferred]** The step
+was not limited by GPU arithmetic: the A100 and H100 were 30% slower than the A10, not several times
+faster. Epoch 2 was ~180 s longer than epoch 1 on every GPU because of the CPU prototype refresh.
+
+### Profiler results (trainer 0.4.0)
+
+`torch.profiler` over 40 ordinary JEPA steps from optimizer step 305 (A10 `8049e933`, A100
+`4e66b2f9`). The profiler roughly doubles host time per step. All **[measured]**:
 
 | Per step | A10 (Intel 8358) | A100 (AMD 7J13) |
 |---|---:|---:|
@@ -43,262 +256,59 @@ compare the two columns with each other, and the unprofiled times with the bench
 | GRU forward with cuDNN on: calls / CPU / launches | 6.0 / 1.3 ms / 26 | 6.0 / 1.4 ms / 26 |
 | Backward `MmBackward0` + `ThnnFusedGruCellBackward0` + `TBackward0` | 255 ms | 345 ms |
 | Backward `CudnnRnnBackward0` | 5 ms | 6 ms |
-| Reduce kernels | 2,220 (11 ms) | 4,210 (25 ms) |
-| SM clock while training (`nvidia-smi`, median / max) | 1,695 / 1,695 MHz | 1,095 / 1,320 MHz |
+| SM clock while training (median / max) | 1,695 / 1,695 MHz | 1,095 / 1,320 MHz |
 
-What this shows:
+Findings:
+1. **The step was host-bound.** The GPU was busy for about 27–30% of each step.
+2. **Most of the launches came from one place.** `clean_context_representation` disabled cuDNN on
+   every step, so the GRUs ran one time step at a time.
+3. **Fixed in 0.5.0.** `clean_forward_mode` keeps the dropout-free GRUs in training mode with cuDNN
+   on, which gave 4.6× on epoch 1.
+4. **Why the A100 was slower.** It paid 25–40% more for every host-side cost on its AMD EPYC 7J13,
+   and it ran at its 1,095 MHz application clock.
 
-1. **The model is host-bound.** Even without the profiler, the GPU is busy for only about 27% of the
-   A10's step, and about 30% of the A100's. The rest of the time it waits for the CPU to queue
-   kernels.
-2. **Most launches come from the GRU running with cuDNN disabled.** Then PyTorch runs the GRU one
-   time step at a time (`aten::_thnn_fused_gru_cell`): 135 steps × 2 directions per layer, plus the
-   matching per-step `mm`/`t` in backward. That path takes about 57% of the profiled step. The same
-   layers with cuDNN cost about 1 ms forward and 5 ms backward.
-3. **Where it happens.** `train/jepa_context_generalization.py:clean_context_representation` switches
-   modules to eval mode and wraps the pass in `torch.backends.cudnn.flags(enabled=False)`, because
-   cuDNN's eval-mode RNN can't backpropagate. It runs on **every** step, at
-   `train/train_paths_gen.py:21898`, for the clean context pass. That accounts for 3 of the 4.2 slow
-   calls per step. The rest is the VAMP2 panel (`train/jepa_vamp2.py:102`, every 32 updates).
-4. **Why the A100 is slower.** Every host-side cost is 25–40% higher on its AMD EPYC 7J13 (launch
-   4.3 → 6.0 µs). Its GPU also ran at its 1,095 MHz *application* clock, not its 1,410 MHz boost, so
-   these latency-bound tiny kernels each take longer (5.0 → 6.3 µs). It also launches about 2,000 more
-   reduce kernels per step, likely because PyTorch picks a different reduction strategy for the
-   A100's 108 SMs than for the A10's 72.
+Not yet acted on: lock the A100's clock in the job setup (`sudo nvidia-smi -lgc 1410,1410`).
+Irrelevant while the A10 is the chosen GPU.
 
-### Fixes suggested by the profile
+### Batch-size sweep (trainer 0.4.0, SAG on)
 
-| Change | Expected effect | Risk |
-|---|---|---|
-| In `clean_context_representation`, keep `nn.GRU` modules in training mode and leave cuDNN on; put only the other modules in eval mode. The encoder's GRUs are single-layer (`num_layers=1`), so `nn.GRU` applies no dropout and train and eval compute the same function. | Removes about 3/4 of the per-timestep GRU work: about 40% of the step, so roughly **1.5–1.8×** on every GPU. | Low. cuDNN and native kernels round differently (≈1e-6), so results aren't bit-identical with 0.4.0. |
-| The same for the VAMP2 panel (`jepa_vamp2.py`): GRUs in training mode with cuDNN on, so both passes still use the same kernel. | Most of the remaining slow-path work; the VAMP2 step drops from ~1.8 s toward the ordinary step time. | Low, for the same reason; the replay check (`assert_close`, `atol=0`) still compares like with like. |
-| Lock the A100's clock in the job's setup: `sudo nvidia-smi -lgc 1410,1410` (or `-ac 1215,1410`). | Up to about 1.3× for the GPU-side part on the A100. | Workbench-side change, per GPU type. |
-| After that: CUDA graphs / `torch.compile(mode="reduce-overhead")`, fewer host syncs, larger batches (see below). | As in the remedies table. | As in the remedies table. |
+Only `branches.jepa.batch_size` changed. Each run stopped after epoch 1. All **[measured]**:
 
-## Batch-size sweep (2026-11-25, trainer 0.4.0, SAG on)
-
-Only `branches.jepa.batch_size` changed, through a one-line overlay on `path-config-40c.yaml` +
-`short-train.yaml`. There was no learning-rate scaling or other tuning. Each run timed every JEPA
-optimizer step through epoch 1 without a profiler, then stopped. All **[measured]**:
-
-| GPU | Batch | Median step | Rows/s | Epoch 1 (trainer `time=`) | Speed-up | Pause after epoch 1 | $/epoch incl. pause | Peak GPU mem | `val_align` after epoch 1 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| A10 | 256 | 275 ms | 932 | 442 s | 1.00× | 160 s | $0.22 | 1.4 GB | 0.055 |
-| A10 | 512 | 383 ms | 1,337 | 302 s | 1.46× | 154 s | $0.16 | 2.4 GB | 0.090 |
-| A10 | 1024 | 632 ms | **1,620** | **245 s** | **1.80×** | 187 s | $0.15 | 4.8 GB | 0.160 |
-| A10 | 2048 | 1,326 ms | 1,544 | 251 s | 1.76× | 154 s | **$0.14** | 9.6 GB | 0.156 |
-| A100 | 256 | 355 ms | 720 | 568 s | 1.00× | 157 s | $0.40 | 1.4 GB | 0.052 |
-| A100 | 512 | 459 ms | 1,115 | 361 s | 1.57× | 145 s | $0.28 | 2.4 GB | 0.088 |
-| A100 | 1024 | 752 ms | 1,362 | 291 s | 1.95× | 170 s | $0.25 | 4.8 GB | 0.158 |
-| A100 | 2048 | 1,479 ms | 1,385 | 276 s | 2.06× | 146 s | $0.23 | 9.6 GB | 0.153 |
+| GPU | Batch | Median step | Rows/s | Epoch 1 | Speed-up | Pause after epoch 1 | Peak GPU mem | `val_align` after epoch 1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A10 | 256 | 275 ms | 932 | 442 s | 1.00× | 160 s | 1.4 GB | 0.055 |
+| A10 | 512 | 383 ms | 1,337 | 302 s | 1.46× | 154 s | 2.4 GB | 0.090 |
+| A10 | 1024 | 632 ms | 1,620 | 245 s | 1.80× | 187 s | 4.8 GB | 0.160 |
+| A10 | 2048 | 1,326 ms | 1,544 | 251 s | 1.76× | 154 s | 9.6 GB | 0.156 |
+| A100 | 256 | 355 ms | 720 | 568 s | 1.00× | 157 s | 1.4 GB | 0.052 |
+| A100 | 512 | 459 ms | 1,115 | 361 s | 1.57× | 145 s | 2.4 GB | 0.088 |
+| A100 | 1024 | 752 ms | 1,362 | 291 s | 1.95× | 170 s | 4.8 GB | 0.158 |
+| A100 | 2048 | 1,479 ms | 1,385 | 276 s | 2.06× | 146 s | 9.6 GB | 0.153 |
 
 Runs: A10 `2ec89d79` `9eb1de16` `030e88af` `60b17f80`; A100 `31320d4e` `45fde415` `77030d0c`
-`d4a1d593`. The pause is the time between the last step of epoch 1 and the first step of epoch 2
-(end-of-epoch validation and diagnostics). It is not part of the trainer's `time=`, and it doesn't
-depend on batch size. `val_align` (lower is better) is after one epoch, i.e. after 4–8× fewer
-updates at the larger batches; it says nothing yet about the quality reached after full training.
+`d4a1d593`. The pause is the time between epoch 1's last step and epoch 2's first: validation and
+diagnostics, outside `time=`.
 
-What this shows:
+What the sweep showed:
+- **The step split into a fixed part and a per-row part.** **[inferred]** Fitting it gave
+  155 ms + 0.47 ms/row on the A10, and 225 ms + 0.52 ms/row on the A100. The fixed part was the
+  cuDNN-off GRU, removed in 0.5.0. The per-row part fitted the SAG graph's CPU loop over rows.
+- **Larger batches still help, but less.** On 0.6.0 the fixed part is gone, so batch 1024 no longer
+  helps (see the baseline).
 
-1. **With today's code, larger batches give at most about 1.8× on the A10 and 2× on the A100.** Both
-   level off above batch 1024. At batch 2048 the A10 is slightly slower than at 1024.
-2. **The A10 stays faster and cheaper at every batch size.** The A100's larger GPU doesn't help,
-   because both GPUs stop scaling at about the same rate (1,600 vs 1,400 rows per second). If the GPU
-   were the limit, the A100 would keep scaling well past the A10.
-3. **Step time splits into a fixed part and a per-row part.** Fitting
-   `step ≈ fixed + per_row × batch` to batches 256 and 1024 gives about 155 ms + 0.47 ms/row on the A10,
-   and 225 ms + 0.52 ms/row on the A100. At 2048 the step is 20% above the line, so something grows
-   faster than the batch. **[inferred]** The fixed part is mainly the cuDNN-off GRU, whose kernel
-   count depends on the time steps rather than the batch. The per-row part fits the SAG graph's Python
-   loop over every row on the CPU, and its O(B²) matrices explain the extra cost at 2048.
-4. **The end-of-epoch pause is a large fixed cost.** At about 150–190 s, it is 40–75% of the training
-   time per epoch once the batch is ≥1024. It has to shrink too, or large batches are worth much less
-   over 200+ epochs.
-5. **Memory is not a constraint:** 9.6 GB at batch 2048, on the A10's 24 GB.
+### Hypotheses from 0.3.x, and where they stand
 
-**[conjecture]** What each fix should do: fixing the cuDNN-off clean pass cuts the fixed part, which
-helps most at small batches. Vectorising SAG on the GPU cuts the per-row part, which is what is
-blocking larger batches now. With both fixes, batches of 1024–2048 should scale much further, and
-that is when the A100's bigger GPU could start to pay off.
-
-## What was measured
-
-Four runs of the same job: the same wheel (0.3.1 on the A10, 0.3.2 on the others; 0.3.2 only changes
-the cache check), the same t40 dataset, and the configs `path-config-40c.yaml` + `short-train.yaml`
-(4 JEPA epochs). All used Python 3.12.16, NumPy 2.5.5 and PyTorch 2.13.0+cu129, one GPU per run. All
-four reached the same accuracy (top-1 0.426–0.433), so they did equivalent work.
-
-| GPU | Host CPU (vCPUs) | Driver | Ordinary step | VAMP2 step | Epoch 1 | Epoch 2 | Epoch 4 | $/h | $/epoch |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **A10 24 GB** | Intel Xeon Platinum 8358, Ice Lake, 2.6 GHz base (×30)* | 570.148 | **0.268 s** | **1.79 s** | **436 s** | **616 s** | **491 s** | 1.29 | **0.16** |
-| H100 PCIe 80 GB | Intel Xeon Platinum 8480+ (×26) | 570.148 | 0.347 s | 2.50 s | 569 s | 751 s | 636 s | 3.79 | 0.60 |
-| A100 SXM4 40 GB | AMD EPYC 7J13, Milan (×30) | 570.148 | 0.362 s | 2.44 s | 581 s | 764 s | 638 s | 1.99 | 0.32 |
-| RTX A6000 48 GB | AMD EPYC Rome (×14) | 580.105 | 0.433 s | 2.99 s | 704 s | 913 s | 764 s | 1.09 | 0.21 |
-
-Step times are the trainer's own `step_s(ordinary/scheduled)` at update 1280. They drift up by about
-5% by update 3840 on every GPU. Epoch 3 logs no time. Prices are Lambda on-demand rates from
-SkyPilot's catalog. Runs: A10 `fff5ae17`, A100 `4f8424d2`, H100 `fccf49a3`, A6000 `0c62ee55`.
-
-\* CPU recorded on a later A10 node of the same type (run `6ae4c2c4`); the benchmark run predates the
-`[giskard] env:` line.
-
-Ordinary step relative to the A10: H100 1.29×, A100 1.35×, A6000 1.62×.
-
-### Model and step shape (from the job log)
-
-- Context encoder `lob_gru`: 3 layers, width 64, residual adds and two skips, attention readout (9
-  heads), `execution=explicit_single_layer_grus`. Total 139,318 parameters.
-- Input windows of 135 time steps × 41 features; 329,671 training and 174,718 validation windows;
-  batch size 256, so 1,288 steps per epoch.
-- Several forward passes per step: clean and corrupted context views (feature masking, modality
-  dropout, Gaussian noise), a future encoder and a predictor. The losses include alignment,
-  reconstruction, future variance, prototype, consistency, statistics, SAG and VICReg.
-- Every 32 updates, a VAMP2 panel step (1,024 rows, `torch.autograd.grad`) runs with cuDNN disabled,
-  as of the 0.3.1 fix for the eval-mode RNN backward crash.
-- The prototype labeller is fitted on the CPU (`prototype_fit_device=cpu`).
-
-## What the numbers rule out
-
-- **[inferred] GPU throughput is not the limit.** In rough terms, one step's arithmetic is tens of
-  GFLOP: a width-64 GRU over 135 steps at batch 256, a few passes, forward and backward. An A10 does
-  that in a few milliseconds. The measured step takes 268 ms, so the GPU is probably busy only a small
-  fraction of the time. Faster GPUs make no difference to the rest.
-- **[inferred] VAMP2 slows every GPU by about the same factor.** The VAMP2 step costs 6.7–7.2× an
-  ordinary step on all four GPUs. It adds about 15% to each epoch everywhere, so it doesn't explain the
-  A100's slowdown relative to the A10. Fixing it is still the easiest gain.
-- **[inferred] The extra work in epoch 2 runs at about the same speed on three of the four nodes.**
-  Epoch 2 (with prototype evaluation) is 180–183 s longer than epoch 1 on the A10, A100 and H100, and
-  209 s longer on the A6000. Whatever runs there, probably the CPU prototype fit and the evaluation,
-  isn't what makes the A100 slower.
-- **[inferred] Software versions are ruled out.** All four nodes ran the same Python, NumPy and
-  PyTorch builds. The A10, A100 and H100 nodes also had the same driver.
-- **[inferred] CPU vendor alone doesn't explain it.** The Intel H100 node was as slow as the AMD A100
-  node, so "AMD is slower" isn't enough.
-
-## Likely explanations
-
-Ranked by how well each fits the numbers. These can be told apart with the checks in the next
-section.
-
-### 1. Per-kernel latency dominates, and the A10 has the lowest
-
-**[conjecture]** A recurrent model at batch 256 issues thousands of small kernels per step. Each gate
-GEMM per time step is about 256×64 by 64×192: too small to fill a large GPU, so its time is set by
-launch latency and clock speed, not SM count. The GRU's 135 steps must run in order, so they can't
-overlap. The A10's boost clock (about 1.7 GHz) is higher than the A100's (about 1.4 GHz), which is
-about the size of the gap measured. Big GPUs also pay more fixed cost per kernel for scheduling across
-more SMs.
-
-*Fits:* the A100 is slower than the A10 by about the ratio of their clocks. *Doesn't fit well:* the
-H100 PCIe and the A6000 have clocks as high as or higher than the A10's, but are slower too. So this
-is probably only part of the explanation.
-
-### 2. Single-thread host speed limits the Python and launch path
-
-**[conjecture]** When kernels are tiny, each step's time is mostly the CPU's time to run the Python
-training loop and queue the kernels through PyTorch's dispatcher, one thread. The A10, A100 and H100
-nodes are VMs with different CPU generations, clocks and virtualisation overhead. A slower core, or a
-vCPU without turbo, stretches every step by the same factor. The A6000 node, with an older AMD Rome
-CPU, is the slowest, which fits this explanation.
-
-*Fits:* the order A10 < H100 ≈ A100 < A6000, with step times shifted by a nearly constant factor.
-*Check:* a single-thread Python benchmark and a loop of empty kernel launches on each node type.
-
-### 3. Synchronisation every step serialises the CPU and GPU
-
-**[conjecture]** The trainer logs `grad_p95`, clip rates and several loss terms. If any of them is
-computed with `.item()`, `.cpu()` or NumPy each step, the CPU waits for the GPU every step and can't
-queue ahead. The step time then becomes CPU time plus GPU latency, with no overlap. That makes both of
-the costs above worse.
-
-*Check:* look for host reads in the inner step (`.item()`, `float(tensor)`, `.cpu()`, `.numpy()`,
-`torch.quantile` on gradients followed by Python logic). PyTorch's
-`torch.cuda.set_sync_debug_mode("warn")` reports each one.
-
-### 4. Batches are gathered and augmented on the CPU
-
-**[conjecture]** The arrays are loaded into host memory: about 7.3 GB of training context and 3.9 GB
-of validation context in float32. If each batch is gathered by random index in NumPy, augmented on
-the CPU (feature masks, modality dropout, noise) and copied from unpinned memory, that's per-step CPU
-work, plus a copy that can't overlap with compute.
-
-*Check:* time the batch-preparation part of the step on its own. The whole dataset fits on the A100
-40 GB and the H100 80 GB, where gathering on the GPU would remove this cost.
-
-### 5. `explicit_single_layer_grus` may step through time in Python
-
-**[conjecture]** If the 3-layer encoder runs one `nn.GRU` per layer, each layer is one cuDNN call,
-which is reasonably efficient. If it loops over the 135 time steps in Python (`GRUCell` or manual
-gates), that's about 400 Python iterations and several thousand kernels per forward pass, more in
-backward, and more again for each extra pass (clean and corrupted views, future encoder). That
-pattern would explain most of the step time on every GPU.
-
-*Check:* read how `explicit_single_layer_grus` is implemented. This is the first thing to look at in
-the code.
-
-## Checks to run before changing code
-
-1. **Profile 50 steps on the A10 and the A100** with `torch.profiler`, including CUDA activity and
-   host-side stacks. Compare host time per step, the number of kernel launches, total GPU kernel time,
-   and idle gaps on the GPU. If GPU kernel time is a small fraction of the step on both, explanations
-   2–5 apply. If kernel time itself is longer on the A100, explanation 1 does.
-2. **Count synchronisations** with `torch.cuda.set_sync_debug_mode("warn")` for a few steps.
-3. **Micro-benchmark each node type** with a small diagnostic wheel run through the workbench, about
-   10 minutes and well under $1 per GPU type. It would measure:
-   - a single-thread Python loop;
-   - 10,000 empty-kernel launches;
-   - a 256×64×192 GEMM loop;
-   - one `nn.GRU` forward and backward at batch 256 × 135 steps, with cuDNN and without;
-   - a 6 MB host-to-device copy, pinned and unpinned.
-
-   That separates CPU speed from GPU latency without touching the trainer.
-4. **Log GPU utilisation** during a normal run (`nvidia-smi` every 30 s). The workbench job can add
-   this to every run's log.
-
-## Possible remedies and likely gains
-
-These are estimates for a launch- and host-bound model of this kind, not promises. Each assumes the
-profile confirms the matching cause. Gains multiply only partly, since each one removes part of the
-same overhead.
-
-| Change | Addresses | A10 | A100 / H100 | Notes |
-|---|---|---:|---:|---|
-| Run each GRU layer as one `nn.GRU` call over all time steps, not a Python loop over time | 5 | 2–5× if it loops now | 2–5× | Only applies if the current code loops in Python. Residual and skip connections between layers can stay. |
-| CUDA graphs or `torch.compile(mode="reduce-overhead")` for the step | 1, 2 | 1.5–3× | 2–5× | Needs fixed shapes (drop the last partial batch) and no host syncs inside the captured region. RNG for the augmentations must be graph-safe. |
-| Remove host syncs from the inner step; compute logging statistics every N steps | 3 | 1.1–1.5× | 1.1–1.5× | Also needed before CUDA graphs can work. |
-| Keep the dataset on the GPU; gather and augment batches there | 4 | limited (24 GB) | 1.1–1.5× | The training and validation arrays together are about 11 GB in float32. That fits on the A100 and H100, and in bf16 on the A10. |
-| Larger batches (1024–4096), with learning rate and regulariser weights adjusted | 1, 2 | about 1.5–2× | 3–8× | The biggest gain on large GPUs: the same fixed cost per kernel then does more work. It changes how training behaves (VICReg, prototype statistics, VAMP2 panel), so the model owner has to decide. |
-| Limit the 0.3.1 cuDNN-off workaround to the double-backward part, or run the panel in train mode with dropout off | VAMP2 | about 1.1× | about 1.1× | The VAMP2 step is about 15% of each epoch on every GPU. |
-| bf16 autocast | compute | small | small now | Helps only once the model is compute-bound, after the changes above. |
-| Fit prototypes on the GPU | epoch-2 overhead | saves part of the ~180 s per evaluation epoch | the same | The same small saving on every GPU. |
-
-## When a bigger GPU would be worth it
-
-- **[inferred]** For the same work, a GPU matches the A10's cost per epoch only if it is faster by its
-  price ratio: **1.54× for the A100** ($1.99 vs $1.29 per hour) and **2.94× for the H100** ($3.79).
-  Today they are 0.77× and 0.79× as fast.
-- **[conjecture]** Changes that only cut fixed overhead (CUDA graphs, no syncs, data on the GPU) speed
-  up every GPU. They probably keep the A10 the cheapest per epoch while making all runs much shorter.
-  Larger batches are what let the A100 and H100 use their extra compute. With batch 2048 and graphs,
-  the A100 could plausibly reach 2–4× the A10's throughput. That would pass its break-even point and
-  bring a 200-epoch run from about 29 hours on the A10 to under 10.
-- Until the trainer changes, the workbench stays on the A10: about 29 hours and about $37 for 200
-  epochs, against about $73 on the A100 and about $137 on the H100.
-
-## Gaps in the data
-
-- The A10 benchmark node's CPU wasn't logged; a later A10 node of the same type reported an Intel
-  Xeon Platinum 8358 (Ice Lake, 2.6 GHz base, 3.4 GHz turbo). The H100 node's Xeon 8480+ has a
-  lower base clock (2.0 GHz), which fits explanation 2.
-- The profile covers ordinary steps only: the stack-attributed window and the micro-benchmarks
-  didn't finish within the 60-minute run limit, because building the profiler's report tables
-  in-process took 7–11 minutes per window. Next time, export the trace only and analyse it
-  offline.
-- There is one run per GPU type. Lambda nodes of the same type can differ in host CPU, as the H100
-  PCIe and SXM5 offerings do.
+| Hypothesis | Status |
+|---|---|
+| Per-kernel latency and clock speed dominate | Confirmed as part of the cause; largely removed by the 0.5.0 cuDNN fix |
+| Single-thread host speed limits the launch path | Confirmed: the A100's AMD host was 25–40% slower per launch. Still visible at batch 256 on 0.6.0 |
+| A host sync every step serialises the CPU and GPU | Unchecked. `torch.cuda.set_sync_debug_mode("warn")` would show it |
+| Batches gathered and augmented on the CPU | Unchecked. The 11 GB of training data fits on the A100 and H100; in bf16 on the A10 |
+| `explicit_single_layer_grus` steps through time in Python | Ruled out by the profile: with cuDNN on, a GRU forward is 26 launches, so each layer is one `nn.GRU` call. The per-timestep path came from cuDNN being off |
+| CPU prototype fit costs ~180 s per refresh | Fixed in 0.6.0 (GPU K-means, 13–18 s per refresh) |
 
 ---
 
-Data source: giskard-wb-api job logs for runs `fff5ae17`, `4f8424d2`, `fccf49a3` and `0c62ee55` on
-2026-11-24 (A100, H100 and A6000 on trainer 0.3.2; A10 on 0.3.1). Throughput and cost figures come
-from the trainer's step and epoch timings and Lambda list prices.
+Data sources: giskard-wb-api job logs and run outputs (`stage_timing.json`, `jepa/metrics.jsonl`,
+`jepa/refresh/prototype_refresh_epoch_*.json`) for the runs named above. Prices are Lambda on-demand
+rates from SkyPilot's catalog.
