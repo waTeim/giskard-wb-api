@@ -231,6 +231,19 @@ async def test_marks_status_uncertain_when_skypilot_is_unreachable_instead_of_gu
     assert 'API server unreachable' in status['lastError']
 
 
+async def test_clears_a_transient_status_check_error_once_skypilot_answers_again(ctx):
+    run = await start_run(ctx)
+    ctx.sky.fail_queue = True
+    await ctx.service.reconcile()
+    ctx.sky.fail_queue = False
+    ctx.sky.set_status(100, 'SUCCEEDED')
+    await ctx.service.reconcile()
+    status = (await call(ctx, 'GET', f'/api/runs/{run["id"]}/status')).json()
+    assert status['state'] == 'succeeded'
+    assert status['statusUncertain'] is False
+    assert status.get('lastError') is None
+
+
 async def test_fails_the_run_and_records_the_error_when_launch_fails(ctx):
     async def no_capacity(job_name, task):
         raise RuntimeError('No Lambda capacity for H100:8')

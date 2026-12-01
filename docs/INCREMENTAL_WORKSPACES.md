@@ -67,8 +67,14 @@ The job runs the trainer with these arguments:
 ```
 python -m giskard_trainer --base-store <base> --cache-store <cache> --results-store <results>
   --run-id <run id> [--parent-run <parent id>] --file-ops ~/giskard/file-ops
-  --exit-record <file> --config … --output ~/giskard/work/output
+  --exit-record <file> [--publish-caches-early] --config … --output ~/giskard/work/output
 ```
+
+- **Early cache publication** (trainer 0.7.2 and newer). The job adds `--publish-caches-early`, and
+  the run's `workspace` shows `"publishCachesEarly": true`. The trainer then publishes each
+  context cache to the shared cache store as soon as it's built, instead of only when it exits.
+  A run that is stopped, reaches its time limit or is killed still leaves its finished caches for
+  the next run. This costs some hashing and upload time during the run.
 
 - **No dataset download.** The trainer stages its inputs: the base files, the parent's workspace
   and, on demand, caches. It verifies each against its SHA-256.
@@ -129,6 +135,28 @@ When an incremental run reaches a terminal state, the server:
 files live in the ancestors' own outputs. The parent's resolved configs are read from wherever
 its provenance says they are. A parent without `provenance.json` returns
 `409 not_extendable`.
+
+## Seeding a legacy Stage B cache
+
+Datasets sealed before trainer 0.7.2 hold their Stage B cache under its statistics-keyed name, e.g.
+`stage_b.bd83cf62….h5` in T40. The trainer looks the cache up by its recipe-keyed verification
+record, `stage_b.<recipe hash>.verified.json`. If that record is in neither the base nor the
+shared cache store, the trainer rebuilds Stage B and every cache keyed on it (V8, V9). See
+[TRAINER_071_CACHE_QUESTIONS.md](TRAINER_071_CACHE_QUESTIONS.md) and
+[trainer_cache_answers.md](trainer_cache_answers.md).
+
+To seed the record once per dataset:
+1. Put the record and the legacy HDF5 side by side in one directory. A record written by an
+   earlier full-workspace run, in its `outputs/dataset/context_cache/`, will do.
+2. Run the trainer's command:
+   ```sh
+   python -m train.lambda_workspace publish-stage-b-record --record <dir>/stage_b.<recipe>.verified.json \
+     --base-store r2:giskard-datasets/t40-823fc8d5 --cache-store r2:giskard-results/cache --file-ops <file-ops>
+   ```
+   It checks the HDF5 against the sealed inventory, then creates only the record, at
+   `cache/<fingerprint>/context_cache/`.
+
+T40 (`t40-823fc8d5`) was seeded on 2026-12-01 with the record from run `67dd6e18`.
 
 ## Limits
 

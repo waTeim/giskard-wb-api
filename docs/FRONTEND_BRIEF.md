@@ -265,7 +265,7 @@ interface Run {
     artifactLabel?: string; runName?: string; minMovingEpochs?: number; maxMovingEpochs?: number; epochs?: number;
   };
   // Set when the run is submitted: how its inputs are staged and outputs saved.
-  workspace?: { mode: 'full' | 'incremental'; reason?: string; base?: string; cache?: string; results?: string; parentRun?: string };
+  workspace?: { mode: 'full' | 'incremental'; reason?: string; base?: string; cache?: string; results?: string; parentRun?: string; publishCachesEarly?: boolean };
   // Set when an incremental run has finished: summary of its published provenance.
   publication?: {
     state: 'published' | 'missing' | 'invalid'; checkedAt: string;

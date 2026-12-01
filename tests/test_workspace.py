@@ -98,6 +98,13 @@ async def test_runs_new_trainers_on_sealed_datasets_incrementally(ctx):
         'minio:giskard-datasets/reviews', 'minio:giskard-results/cache', 'minio:giskard-results'
     )
     assert 'GISKARD_PARENT_RUN_ID' not in envs
+    assert 'GISKARD_PUBLISH_CACHES_EARLY' not in envs  # 0.7.1 has no --publish-caches-early
+
+
+async def test_trainers_from_0_7_2_publish_caches_early(ctx):
+    run, envs = await start(ctx, await create(ctx, wheel='wheels/giskard_trainer-0.7.2-py3-none-any.whl'))
+    assert run['workspace']['mode'] == 'incremental' and run['workspace']['publishCachesEarly'] is True
+    assert envs['GISKARD_PUBLISH_CACHES_EARLY'] == '1'
 
 
 @pytest.mark.parametrize(

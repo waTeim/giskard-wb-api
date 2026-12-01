@@ -26,6 +26,9 @@ from .extension import trainer_version
 
 TRAINER = 'giskard_trainer'
 MIN_VERSION = (0, 7, 1)
+# The first version with --publish-caches-early: each finished cache is published as soon as
+# it is built, so a run that is stopped or killed still leaves its caches to the next one.
+EARLY_CACHE_VERSION = (0, 7, 2)
 MANIFEST = 'trainer-artifacts.json'
 PROVENANCE = 'provenance.json'
 RUNS_DIR = 'runs/'
@@ -60,6 +63,12 @@ def supports(trainer: dict[str, Any]) -> bool:
         and version[0] == TRAINER
         and version[1] >= MIN_VERSION
     )
+
+
+def publishes_caches_early(trainer: dict[str, Any]) -> bool:
+    """Whether the trainer can publish each cache as soon as it is built."""
+    version = trainer_version(trainer['key'])
+    return supports(trainer) and version is not None and version[1] >= EARLY_CACHE_VERSION
 
 
 def results_root(run: dict[str, Any]) -> str | None:

@@ -132,6 +132,7 @@ class Workspace(TypedDict):
     base: NotRequired[str]
     cache: NotRequired[str]
     results: NotRequired[str]
+    publishCachesEarly: NotRequired[bool]  # trainer 0.7.2+: caches published as soon as built
     parentRun: NotRequired[str]
 
 

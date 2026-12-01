@@ -79,6 +79,9 @@ def _not_extendable(detail: str) -> ApiError:
     return ApiError(422, 'not_extendable', 'The run cannot be extended this way', [detail])
 
 
+STATUS_CHECK_FAILED = 'Status check failed'
+
+
 def map_sky_status(run: Run, status: str | None) -> RunState | None:
     """Maps a SkyPilot ManagedJobStatus to a run state, taking requested stop/abort into account."""
     ex = run['execution']
@@ -430,6 +433,8 @@ class RunService:
             'cache': ws.store_id(results_store, bucket, root + ws.CACHE_DIR),
             'results': ws.store_id(results_store, bucket, root),
         }
+        if ws.publishes_caches_early(run['trainer']):
+            plan['publishCachesEarly'] = True
         if from_incremental:
             for key, what in (('base', 'dataset'), ('results', 'results location')):
                 if plan[key] != parent_ws.get(key):
@@ -614,7 +619,7 @@ class RunService:
         try:
             jobs = await self._sky.get_jobs([r['execution']['skyJobId'] for r in runs])
         except Exception as err:
-            message = f'Status check failed: {_message(err)}'
+            message = f'{STATUS_CHECK_FAILED}: {_message(err)}'
 
             def uncertain(run: Run) -> Run | None:
                 if not is_active(run):
@@ -641,6 +646,9 @@ class RunService:
                 ex['message'] = f'SkyPilot does not report job {ex.get("skyJobId")}; state is unconfirmed'
                 return run
             ex['statusUncertain'] = False
+            # A transient polling error is resolved by this successful check.
+            if ex.get('lastError', '').startswith(STATUS_CHECK_FAILED):
+                del ex['lastError']
             if job.status is not None:
                 ex['skyStatus'] = job.status
             if job.start_at and 'startedAt' not in ex:

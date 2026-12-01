@@ -354,6 +354,7 @@ if [ "$INCREMENTAL" = 1 ]; then
     --results-store "$GISKARD_RESULTS_STORE_ID" --run-id "$GISKARD_RUN_ID" --file-ops "$GISKARD_FILE_OPS")
   TRAINER_ARGS=("${WORKSPACE_ARGS[@]}" --exit-record "$W/exit-record.json")
   [ -n "${GISKARD_PARENT_RUN_ID:-}" ] && TRAINER_ARGS+=(--parent-run "$GISKARD_PARENT_RUN_ID")
+  [ "${GISKARD_PUBLISH_CACHES_EARLY:-}" = 1 ] && TRAINER_ARGS+=(--publish-caches-early)
 else
   echo "[giskard] downloading dataset"
   if [ "$GISKARD_DATASET_KIND" = "prefix" ]; then
@@ -516,6 +517,8 @@ def build_task(
         }
         if parent := workspace.get('parentRun'):
             workspace_envs['GISKARD_PARENT_RUN_ID'] = parent
+        if workspace.get('publishCachesEarly'):
+            workspace_envs['GISKARD_PUBLISH_CACHES_EARLY'] = '1'
         # The trainer reaches every store its ids name through the file-operation helper.
         used_stores |= {ident.split(':', 1)[0] for ident in (workspace['base'], workspace['cache'], workspace['results'])}
     store_secrets: dict[str, str] = {}
