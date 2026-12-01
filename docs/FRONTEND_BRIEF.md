@@ -49,6 +49,16 @@ Redirects to Keycloak. There is no username/password form in the app.
   - A visible warning when `statusUncertain` is true: "Status may be out of date: the last check
     against SkyPilot failed".
   - When `cancellation.accepted` is false, show `cancellation.error` and offer **Retry abort**.
+- **Extend** (terminal runs, in the header): a dialog that calls `GET /checkpoints`, then
+  `POST /extend`, and opens the new draft in the form for review. See
+  [RUN_EXTENSION.md](RUN_EXTENSION.md) for the full behaviour.
+  - **Continue** is offered when a lineage has `latest`.
+  - **Fork** shows a lineage picker (only when there are several) and an epoch picker. Only
+    `forkable` epochs are enabled, and `freezeEpoch` is marked. It also asks for "more epochs".
+  - Both prefill compute from the parent. Prompt for a longer `maxRuntimeMinutes`, since the
+    inherited limit is usually too short.
+  - On a run with `extension`, show "Fork of <parent> at epoch E (+N)" or "Continuation of
+    <parent>", linking to `extension.parentRunId`.
 - **Definition tab:** a read-only view of trainer, dataset, config and compute. Each config layer is shown
   in order, as formatted JSON or YAML, or as the object path. Drafts get an **Edit** button.
 - **Logs tab:** a monospace log viewer, auto-refreshing every 5 s while the run is active.
@@ -160,6 +170,9 @@ Base URL from config. JSON in and out. All `/api` endpoints require the bearer t
 | `GET` | `/api/runs/{id}/logs?tail=1000` | 200 `{id, skyJobId, tail, logs}` | `logs` is one string. `tail` 1 to 20000 |
 | `POST` | `/api/runs/{id}/collect` | 202 `{id, collecting, collectedAt?}` | Re-list outputs in the background |
 | `GET` | `/api/runs/{id}/results` | 200 results | Last listing, with download URLs |
+| `GET` | `/api/runs/{id}/checkpoints` | 200 checkpoints | Terminal runs only (`409` otherwise). Training histories and their resumable checkpoints, for the Extend dialog |
+| `GET` | `/api/runs/{id}/clade` | 200 clade | The clade a finished incremental run belongs to: `{id, name, datasetFingerprint, environment, members: [{runId, name, parent, depth, mode, state, exitCode, lineages, fromEpoch?…}], cachesUsed}`. `404` if it has none. For a family-tree view |
+| `POST` | `/api/runs/{id}/extend` | 201 run | New draft that forks or continues the run. Body `{mode: 'fork', fromEpoch, moreEpochs, lineage?, maxMovingEpochs?, artifactLabel?, runName?, name?, trainer?, compute?, destination?}` or `{mode: 'continue', name?, trainer?, compute?, destination?}`. `422 not_extendable` with the reason in `details` |
 | `GET` | `/api/options` | 200 options | Dropdown data: GPUs and counts, stores, approved trainer/dataset/config locations, results destinations, limits. Fetch once per session |
 | `GET` | `/api/browse?kind=&location=&path=&limit=&cursor=` | 200 listing | One folder level of a location, for file pickers |
 | `GET` | `/api/configs?limit=50&offset=0&mine=true` | 200 `{configs, total, limit, offset}` | Saved configs, newest first, without `value` |
@@ -244,6 +257,23 @@ interface Run {
     cancellation?: { requestedAt: string; accepted: boolean; error?: string };
   };
   resultsListing: { collecting: boolean; collectedAt?: string; truncated: boolean; error?: string; objects: ResultObject[] };
+  // Set on runs created by POST /extend.
+  extension?: {
+    mode: 'fork' | 'continue'; parentRunId: string;
+    // fork only: what was forked and the values generated for the child
+    parentArtifactLabel?: string; checkpoint?: string; fromEpoch?: number; moreEpochs?: number;
+    artifactLabel?: string; runName?: string; minMovingEpochs?: number; maxMovingEpochs?: number; epochs?: number;
+  };
+  // Set when the run is submitted: how its inputs are staged and outputs saved.
+  workspace?: { mode: 'full' | 'incremental'; reason?: string; base?: string; cache?: string; results?: string; parentRun?: string };
+  // Set when an incremental run has finished: summary of its published provenance.
+  publication?: {
+    state: 'published' | 'missing' | 'invalid'; checkedAt: string;
+    clade?: string; parent?: string | null; depth?: number; exitCode?: number;
+    uploaded?: Record<string, { objects: number; bytes: number }>;
+    caches?: { hit: string[]; built: string[] }; cacheConflicts?: string[];
+    lineages?: { label: string; freezeEpoch?: number; val_align?: number; taxonomyLineageStatus?: string }[];
+  };
 }
 ```
 

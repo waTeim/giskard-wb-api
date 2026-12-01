@@ -165,7 +165,7 @@ Ranked by expected value. Each should be measured against the A10 batch-256 rows
 | # | Change | Owner | Expected effect |
 |---|---|---|---|
 | 1 | **Log wall time per epoch**, including end-of-epoch validation, diagnostics and checkpoints (e.g. `epoch_wall_s` next to `time=`), and break down the ~9 s unexplained per refresh | Trainer | Narrows the 7–13 h estimate. Shows whether validation or checkpointing is the next target |
-| 2 | Upload only the trainer's outputs, not the dataset directory | Workbench, with a trainer flag or output dir | ~44 GB and ~2.5 min less per run. Grows with the dataset |
+| 2 | Upload only the trainer's outputs, not the dataset directory | Workbench, with a trainer flag or output dir | ~44 GB and ~2.5 min less per run. Grows with the dataset. **But** [run extension](RUN_EXTENSION.md) uses a parent's uploaded dataset as the child's input, so this needs the child's dataset to be assembled from the original dataset plus the parent's `branches/` and `runs/` |
 | 3 | Download only the caches a config uses | Workbench (dataset prefix or manifest), or trainer reports what it needs | **[inferred]** ~28 GB and ~1.5 min less per run |
 | 4 | Shrink the refresh checkpoints (115–156 MB each for a <1 MB model; they carry the full embedding arrays) | Trainer | Fewer GB written and uploaded per refresh; matters at 40 refreshes per run |
 | 5 | Profile one ordinary step at batch 256 on 0.6.0 (`torch.profiler`, export the trace and analyse it offline) | Either | Shows what the per-row cost is now: SAG, augmentation or data gathering |

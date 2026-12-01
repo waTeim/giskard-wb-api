@@ -261,6 +261,44 @@ def _plain(value: Any) -> Any:
     return value.model_dump() if isinstance(value, BaseModel) else value
 
 
+_TRAINER_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$')
+TrainerName = Annotated[
+    StrictStr, _matches(_TRAINER_NAME_RE, 'must be 1 to 100 letters, digits, ".", "_" or "-", starting with a letter or digit')
+]
+
+
+class ExtendRun(_Strict):
+    """POST /api/runs/:id/extend: a new draft run that continues or forks a finished run."""
+
+    # fork: train on from the end of `fromEpoch` with at least `moreEpochs` more moving-target
+    # epochs, as a new artifact. continue: resume the parent's own training from its latest checkpoint.
+    mode: Literal['fork', 'continue']
+    # fork: which training history to fork (`checkpointDir` or `artifactLabel` from
+    # GET /checkpoints); required only when the parent's dataset holds several.
+    lineage: Annotated[StrictStr | None, Field(max_length=200, exclude_if=lambda v: v is None)] = None
+    fromEpoch: Annotated[StrictInt | None, Field(ge=1, exclude_if=lambda v: v is None)] = None
+    moreEpochs: Annotated[StrictInt | None, Field(ge=1, le=100_000, exclude_if=lambda v: v is None)] = None
+    maxMovingEpochs: Annotated[StrictInt | None, Field(ge=1, exclude_if=lambda v: v is None)] = None
+    # fork: the child's artifact label and trainer run name (derived from the parent's when omitted).
+    artifactLabel: TrainerName | None = None
+    runName: TrainerName | None = None
+    # Overrides of what the child inherits from the parent.
+    name: Name | None = None
+    trainer: Trainer | None = None
+    compute: Compute | None = None
+    destination: Destination | None = None
+
+    @model_validator(mode='after')
+    def _mode_fields(self) -> ExtendRun:
+        fork_only = ('lineage', 'fromEpoch', 'moreEpochs', 'maxMovingEpochs', 'artifactLabel', 'runName')
+        if self.mode == 'fork':
+            if missing := [f for f in ('fromEpoch', 'moreEpochs') if getattr(self, f) is None]:
+                raise ValueError(f'fork requires {" and ".join(missing)}')
+        elif present := [f for f in fork_only if getattr(self, f) is not None]:
+            raise ValueError(f'continue does not take {", ".join(present)}')
+        return self
+
+
 class ListQuery(BaseModel):
     limit: int = Field(50, ge=1, le=200)
     offset: int = Field(0, ge=0)

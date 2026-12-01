@@ -87,10 +87,11 @@ def test_run_script_passes_each_config_as_a_repeated_flag(tmp_path):
     loop = loop.replace(' &\n', '\n')
     script = f'''set -uo pipefail
 W={tmp_path}; S3={tmp_path}/s3.py
-python() {{ if [ "$1" = "$S3" ]; then echo "get $3:$4/$5 -> $6" >> {tmp_path}/gets; touch "$6"; else shift 2; echo "$*" > {tmp_path}/argv; fi; }}
+python() {{ if [ "$1" = "$S3" ]; then echo "get $3:$4/$5 -> $6" >> {tmp_path}/gets; touch "$6"; else shift 2; echo "$*" > {tmp_path}/argv; echo "${{GISKARD_RESULTS_STORE-unset}}" > {tmp_path}/results_store; fi; }}
+TRAINER_ARGS=(--dataset "$GISKARD_DATASET_DIR")
 {loop}'''
     env = {
-        'PATH': '/usr/bin:/bin', 'GISKARD_ENTRYPOINT': 'giskard_trainer', 'GISKARD_DATASET_DIR': 'D', 'GISKARD_OUTPUT_DIR': 'O',
+        'PATH': '/usr/bin:/bin', 'GISKARD_ENTRYPOINT': 'giskard_trainer', 'GISKARD_RESULTS_STORE': 'r2', 'GISKARD_DATASET_DIR': 'D', 'GISKARD_OUTPUT_DIR': 'O',
         'GISKARD_ASSET_COUNT': '1',
         'GISKARD_ASSET_1_STORE': 'minio', 'GISKARD_ASSET_1_BUCKET': 'b1', 'GISKARD_ASSET_1_KEY': 'k/regime-map.json', 'GISKARD_ASSET_1_FILE': 'regime-map.json',
         'GISKARD_CONFIG_COUNT': '2',
@@ -101,6 +102,8 @@ python() {{ if [ "$1" = "$S3" ]; then echo "get $3:$4/$5 -> $6" >> {tmp_path}/ge
     assert (tmp_path / 'argv').read_text().split() == [
         '--dataset', 'D', '--config', f'{tmp_path}/configs/1-base.yaml', '--config', f'{tmp_path}/configs/2-exp.yaml', '--output', 'O'
     ]
+    # giskard_trainer 0.7.1+ would take a non-empty value as its --results-store.
+    assert (tmp_path / 'results_store').read_text() == '\n'
     assert (tmp_path / 'gets').read_text().splitlines() == [
         f'get minio:b1/k/regime-map.json -> {tmp_path}/configs/regime-map.json',
         f'get minio:b1/k/base.yaml -> {tmp_path}/configs/1-base.yaml', f'get r2:b2/k/exp.yaml -> {tmp_path}/configs/2-exp.yaml'

@@ -104,6 +104,59 @@ class ResultsListing(TypedDict):
     error: NotRequired[str]
 
 
+class Extension(TypedDict):
+    """How a run was derived from another by POST /api/runs/:id/extend (informational)."""
+
+    mode: Literal['fork', 'continue']
+    parentRunId: str
+    # fork only:
+    parentArtifactLabel: NotRequired[str]
+    checkpoint: NotRequired[str]
+    fromEpoch: NotRequired[int]
+    moreEpochs: NotRequired[int]
+    artifactLabel: NotRequired[str]
+    runName: NotRequired[str]
+    minMovingEpochs: NotRequired[int]
+    maxMovingEpochs: NotRequired[int]
+    epochs: NotRequired[int]
+
+
+class Workspace(TypedDict):
+    """How the job stages inputs and saves outputs, decided when the run is submitted
+    (see runs/workspace.py). `full`: the job downloads the whole dataset and uploads the
+    whole output directory. `incremental`: the trainer stages verified inputs and
+    publishes only new files, addressing storage by these store ids."""
+
+    mode: Literal['full', 'incremental']
+    reason: NotRequired[str]  # full: why the run can't be incremental
+    base: NotRequired[str]
+    cache: NotRequired[str]
+    results: NotRequired[str]
+    parentRun: NotRequired[str]
+
+
+class Publication(TypedDict, total=False):
+    """Summary of an incremental run's published outputs/provenance.json, recorded once
+    the run has finished. `state` is `published`, `missing` (the job published nothing,
+    e.g. it failed while staging) or `invalid`."""
+
+    state: str
+    checkedAt: str
+    clade: str
+    parent: str | None
+    depth: int
+    datasetFingerprint: str
+    base: str
+    cache: str
+    exitCode: int
+    uploaded: dict[str, Any]
+    caches: dict[str, list[str]]
+    cacheConflicts: list[str]
+    lineages: list[dict[str, Any]]
+    environment: dict[str, Any]
+    anchorEnvironment: dict[str, Any]
+
+
 class Run(TypedDict):
     id: str
     name: str
@@ -121,6 +174,12 @@ class Run(TypedDict):
     results: dict[str, str]
     execution: Execution
     resultsListing: ResultsListing
+    # Set on runs created by extending another run.
+    extension: NotRequired[Extension]
+    # Set when the run is submitted.
+    workspace: NotRequired[Workspace]
+    # Set when an incremental run has finished.
+    publication: NotRequired[Publication]
 
 
 def is_active(run: Run) -> bool:

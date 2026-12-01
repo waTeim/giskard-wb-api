@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..timeutil import now
-from .model import ACTIVE_STATES, Run
+from .model import ACTIVE_STATES, TERMINAL_STATES, Run
 
 
 class RunStore:
@@ -91,6 +91,25 @@ class RunStore:
             "SELECT id FROM runs WHERE json_extract(data, '$.resultsListing.collecting') = 1"
         ).fetchall()
         return [r[0] for r in rows]
+
+    def list_unpublished(self) -> list[Run]:
+        """Finished incremental runs whose publication hasn't been recorded yet."""
+        states = sorted(TERMINAL_STATES)
+        rows = self._db.execute(
+            f"SELECT data FROM runs WHERE state IN ({','.join('?' * len(states))}) "
+            "AND json_extract(data, '$.workspace.mode') = 'incremental' "
+            "AND json_extract(data, '$.publication') IS NULL",
+            states,
+        ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def list_clade(self, clade: str) -> list[Run]:
+        """Runs whose recorded publication places them in this clade."""
+        rows = self._db.execute(
+            "SELECT data FROM runs WHERE json_extract(data, '$.publication.clade') = ? ORDER BY created_at, id",
+            (clade,),
+        ).fetchall()
+        return [json.loads(r[0]) for r in rows]
 
     def update(self, id: str, fn: Callable[[Run], Run | None]) -> Run | None:
         """Atomically read-modify-write a run.

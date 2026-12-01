@@ -225,6 +225,20 @@ the results store:
   outputs/...                 job: everything the trainer wrote to --output, same relative paths
 ```
 
+Incremental runs ([INCREMENTAL_WORKSPACES.md](INCREMENTAL_WORKSPACES.md)) use a different
+layout, which needs a results location whose prefix ends in `runs/`. Every object is created
+once and never overwritten, except `clade.json`:
+
+```
+<results root>/runs/<run-id>/
+  inputs/...                  trainer: initial inventory and provenance, configs, fetched caches
+  outputs/dataset/...         trainer: only new or changed files, plus the final trainer-artifacts.json
+  outputs/provenance.json     trainer, written last: where every file of the workspace is stored
+  control/exit.json           trainer: exit status, inventory digest, upload counts
+<results root>/cache/<dataset fingerprint>/context_cache/<name>   trainer: shared caches
+<results root>/clades/<anchor run-id>/clade.json                  server: clade record
+```
+
 - Outputs are uploaded when the trainer exits, even if it failed or was stopped. Nothing is
   uploaded while it is still running.
 - `GET /api/runs/:id/results` returns the listing of `outputs/` with its `store`, `bucket` and

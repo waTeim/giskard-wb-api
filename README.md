@@ -165,6 +165,9 @@ authenticated caller can see and control every run. Each run records its creator
 | `GET` | `/api/runs/:id/logs?tail=1000` | Job logs from SkyPilot |
 | `POST` | `/api/runs/:id/collect` | `202`. Re-list outputs from MinIO in the background |
 | `GET` | `/api/runs/:id/results` | Last collected listing, with presigned GET URLs |
+| `GET` | `/api/runs/:id/checkpoints` | Resumable training checkpoints in a finished run's outputs ([RUN_EXTENSION.md](docs/RUN_EXTENSION.md)) |
+| `POST` | `/api/runs/:id/extend` | New draft that forks or continues a finished run's training. `201` |
+| `GET` | `/api/runs/:id/clade` | The clade of a finished incremental run: anchor, members, caches used ([INCREMENTAL_WORKSPACES.md](docs/INCREMENTAL_WORKSPACES.md)) |
 | `GET` | `/api/options` | Configured GPUs, stores, source locations, results destinations, limits (for dropdowns) |
 | `GET` | `/api/browse?kind&location&path&limit&cursor` | One folder level of an approved source location |
 | `POST` | `/api/configs` | Save a config. `201` |
@@ -302,6 +305,11 @@ relative path (e.g. a regime map) go in the run's `assets` list and are placed n
 `GISKARD_DATASET_DIR`, `GISKARD_OUTPUT_DIR` and, for a single config, `GISKARD_CONFIG_PATH`. When the trainer exits, everything in the output directory is
 uploaded to `<storage.results_location>/<run-id>/outputs/`. This happens even when training
 fails, so partial checkpoints are kept.
+
+**Incremental workspaces.** A `giskard_trainer` 0.7.1+ run on a sealed dataset doesn't download
+the dataset or upload its whole output. The trainer stages verified inputs and publishes only
+its new files, through a file-operation helper the job provides. Related runs form clades that
+share caches and checkpoints. See [INCREMENTAL_WORKSPACES.md](docs/INCREMENTAL_WORKSPACES.md).
 
 **Graceful stop.** `stop` writes a marker object to `<run>/control/STOP`. The job checks
 for it every 15 s. When it finds the marker, the job sends the trainer `SIGTERM` and then

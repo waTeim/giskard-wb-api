@@ -10,7 +10,7 @@ from ..config import Config
 from ..deps import json_body, principal
 from .model import Run
 from .service import RunService
-from .validation import CreateRun, ListQuery, LogsQuery, UpdateRun
+from .validation import CreateRun, ExtendRun, ListQuery, LogsQuery, UpdateRun
 
 def _without_none(values: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in values.items() if v is not None}
@@ -98,6 +98,20 @@ def run_router(service: RunService, config: Config) -> APIRouter:
         listing = service.collect(caller, id)['resultsListing']
         body = _without_none({'id': id, 'collecting': listing['collecting'], 'collectedAt': listing.get('collectedAt')})
         return JSONResponse(body, status_code=202)
+
+    @router.get('/{id}/checkpoints')
+    async def run_checkpoints(id: str, caller: Principal = Caller):
+        return await service.checkpoints(caller, id)
+
+    @router.get('/{id}/clade')
+    async def run_clade(id: str, caller: Principal = Caller):
+        return service.clade(caller, id)
+
+    @router.post('/{id}/extend')
+    async def extend_run(id: str, request: Request, caller: Principal = Caller):
+        inputs = ExtendRun.model_validate(await json_body(request), context=context)
+        run = await service.extend(caller, id, inputs.model_dump(exclude_none=True))
+        return JSONResponse(run, status_code=201, headers={'location': f'/api/runs/{run["id"]}'})
 
     @router.get('/{id}/results')
     async def run_results(id: str, caller: Principal = Caller):

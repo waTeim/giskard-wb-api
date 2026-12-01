@@ -61,6 +61,13 @@ class ObjectStorage(Protocol):
 
     async def put_object(self, store: str, bucket: str, key: str, body: str, content_type: str) -> None: ...
 
+    async def get_text(self, store: str, bucket: str, key: str, max_bytes: int) -> str | None:
+        """A small object's content as UTF-8 text, or None if it doesn't exist.
+
+        Raises ValueError if the object is larger than `max_bytes`.
+        """
+        ...
+
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str: ...
 
 
@@ -90,6 +97,9 @@ class S3Storage:
 
     async def put_object(self, store: str, bucket: str, key: str, body: str, content_type: str) -> None:
         await self._get(store).put_object(bucket, key, body, content_type)
+
+    async def get_text(self, store: str, bucket: str, key: str, max_bytes: int) -> str | None:
+        return await self._get(store).get_text(bucket, key, max_bytes)
 
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
         return self._get(store).presign_get(bucket, key, ttl_seconds)
@@ -178,6 +188,25 @@ class S3Store:
         await asyncio.to_thread(
             self._client.put_object, Bucket=bucket, Key=key, Body=body.encode(), ContentType=content_type
         )
+
+    def _get_text(self, bucket: str, key: str, max_bytes: int) -> str | None:
+        try:
+            # Ask for one byte more than allowed, to tell "exactly max_bytes" from "too large".
+            out = self._client.get_object(Bucket=bucket, Key=key, Range=f'bytes=0-{max_bytes}')
+        except ClientError as err:
+            code = err.response.get('Error', {}).get('Code')
+            if code in ('NoSuchKey', '404'):
+                return None
+            if code == 'InvalidRange':  # an empty object has no byte 0
+                return ''
+            raise
+        body = out['Body'].read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ValueError(f'{bucket}/{key} is larger than {max_bytes} bytes')
+        return body.decode('utf-8')
+
+    async def get_text(self, bucket: str, key: str, max_bytes: int) -> str | None:
+        return await asyncio.to_thread(self._get_text, bucket, key, max_bytes)
 
     def presign_get(self, bucket: str, key: str, ttl_seconds: int) -> str:
         # Signing is local; no network call.

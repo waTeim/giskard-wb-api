@@ -25,10 +25,15 @@ from ..skypilot.client import SkyJob, SkyPilotClient
 from ..skypilot.task import build_task, job_name, paths_of, run_paths
 from ..storage import ObjectStorage
 from ..timeutil import from_epoch, iso, now, parse
+from . import extension as ext
+from . import workspace as ws
 from .model import ACTIVE_STATES, TERMINAL_STATES, ObjectRef, Run, RunState, config_entries, is_active
 from .store import RunStore
+from .validation import MAX_CONFIGS
 
 MAX_RESULT_OBJECTS = 10_000
+# Largest provenance.json read back from storage (it lists every file of a workspace).
+MAX_PROVENANCE_BYTES = 64 * 1024 * 1024
 # A submission with no recorded SkyPilot request after this long is considered lost.
 LOST_SUBMISSION_SECONDS = 2 * 60
 # On-demand status refreshes are skipped if the last check is newer than this.
@@ -68,6 +73,10 @@ def _message(err: BaseException) -> str:
 
 def _age_seconds(timestamp: str) -> float:
     return time.time() - parse(timestamp).timestamp()
+
+
+def _not_extendable(detail: str) -> ApiError:
+    return ApiError(422, 'not_extendable', 'The run cannot be extended this way', [detail])
 
 
 def map_sky_status(run: Run, status: str | None) -> RunState | None:
@@ -163,7 +172,9 @@ class RunService:
             _resolve_store('trainer', trainer, trainer['key'], cfg.allowed_trainer_locations, problems)
         dataset_path = (dataset.get('key') if 'key' in dataset else dataset['prefix']) if dataset else ''
         if dataset:
-            _resolve_store('dataset', dataset, dataset_path, cfg.allowed_dataset_locations, problems)
+            # A run's outputs can be another run's dataset (see `extend`).
+            locations = cfg.allowed_dataset_locations + cfg.results_locations
+            _resolve_store('dataset', dataset, dataset_path, locations, problems)
         # (field name, object) for each referenced config: `config.object`, or `config[i].object`.
         entries = config_entries(config) if config else []
         config_objects: list[tuple[str, ObjectRef]] = [
@@ -204,7 +215,7 @@ class RunService:
         if problems:
             raise ApiError(422, 'invalid_run', 'Run definition rejected', problems)
 
-    async def create(self, principal: Principal, inputs: dict[str, Any]) -> Run:
+    async def create(self, principal: Principal, inputs: dict[str, Any], extension: dict[str, Any] | None = None) -> Run:
         await self._validate_inputs(inputs)
         id = str(uuid.uuid4())
         ts = now()
@@ -226,6 +237,8 @@ class RunService:
             'execution': {'state': 'draft'},
             'resultsListing': {'collecting': False, 'objects': [], 'truncated': False},
         }
+        if extension:
+            run['extension'] = extension  # type: ignore[typeddict-item]
         self._store.insert(run)
         return run
 
@@ -357,8 +370,20 @@ class RunService:
             self._fail(id, f'Could not stage training config in storage: {_message(err)}')
             return
 
+        try:
+            workspace = await self._plan_workspace(run)
+        except Exception as err:
+            self._fail(id, f'Could not prepare the training workspace: {_message(err)}')
+            return
+
+        def planned(r: Run) -> Run:
+            r['workspace'] = workspace  # type: ignore[typeddict-item]
+            return r
+
+        self._store.update(id, planned)
+
         assets = [{**a, 'store': self._ref_store(a)} for a in run.get('assets', [])]
-        name, task = build_task(self._config, run, config_objects, assets)
+        name, task = build_task(self._config, run, config_objects, assets, workspace)  # type: ignore[arg-type]
         try:
             request_id = await self._sky.launch(name, task)
         except Exception as err:
@@ -371,6 +396,46 @@ class RunService:
 
         self._store.update(id, record)
         await self._await_launch(id, request_id)
+
+    async def _plan_workspace(self, run: Run) -> dict[str, Any]:
+        """The run's workspace (see workspace.py): incremental if its trainer, dataset and
+        results location allow it, else full. A child of an incremental run must be
+        incremental too, with the same base and results stores, since its parent's
+        outputs hold only the parent's own files."""
+        parent_id = (run.get('extension') or {}).get('parentRunId')
+        parent = self._store.get(parent_id) if parent_id else None
+        parent_ws: dict[str, Any] = dict((parent or {}).get('workspace') or {})
+        from_incremental = parent_ws.get('mode') == 'incremental'
+
+        def full(reason: str) -> dict[str, Any]:
+            if from_incremental:
+                raise RuntimeError(f'its parent run published its outputs incrementally, but {reason}')
+            return {'mode': 'full', 'reason': reason}
+
+        if not ws.supports(run['trainer']):
+            return full(f'the trainer is not {ws.TRAINER} {".".join(map(str, ws.MIN_VERSION))} or newer')
+        dataset = run['dataset']
+        if 'prefix' not in dataset:
+            return full('the dataset is a single object')
+        root = ws.results_root(run)
+        if root is None:
+            return full(f"the results location's prefix does not end in {ws.RUNS_DIR}")
+        store = self._ref_store(dataset)
+        if not await self._storage.object_exists(store, dataset['bucket'], dataset['prefix'] + ws.MANIFEST):
+            return full(f'the dataset has no {ws.MANIFEST}')
+        results_store, bucket = self._results_store(run), run['results']['bucket']
+        plan = {
+            'mode': 'incremental',
+            'base': ws.store_id(store, dataset['bucket'], dataset['prefix']),
+            'cache': ws.store_id(results_store, bucket, root + ws.CACHE_DIR),
+            'results': ws.store_id(results_store, bucket, root),
+        }
+        if from_incremental:
+            for key, what in (('base', 'dataset'), ('results', 'results location')):
+                if plan[key] != parent_ws.get(key):
+                    raise RuntimeError(f'a child of an incremental run must use its {what} ({parent_ws.get(key)})')
+            plan['parentRun'] = parent_id
+        return plan
 
     async def _await_launch(self, id: str, request_id: str) -> None:
         launch_error: str | None = None
@@ -613,7 +678,9 @@ class RunService:
                     ex['message'] = 'SkyPilot is cancelling the job'
             return run
 
-        self._store.update(id, apply)
+        run = self._store.update(id, apply)
+        if run and self._awaits_publication(run):
+            self._background(f'publication:{id}', lambda: self._record_publication(id))
 
     async def reconcile(self) -> None:
         """Resumes tracking of every active run: refreshes job status and recovers
@@ -638,6 +705,8 @@ class RunService:
                     f'launch:{id}', lambda id=id, since=ex.get('submittedAt', run['updatedAt']): self._recover(id, since)
                 )
         await self.refresh_runs(with_job)
+        for run in self._store.list_unpublished():
+            self._background(f'publication:{run["id"]}', lambda id=run['id']: self._record_publication(id))
 
     async def _recover(self, id: str, submitted_at: str) -> None:
         job_id = await self._find_job_by_name(id)
@@ -649,6 +718,218 @@ class RunService:
                 'Submission was interrupted before SkyPilot acknowledged it and no matching job exists; '
                 'create a new run to retry',
             )
+
+    # -------------------------------------------------------------- extension
+
+    def _parent_dataset(self, run: Run) -> tuple[str, str, str]:
+        """(store, bucket, prefix) of the dataset a finished run wrote into its outputs
+        (with an incremental workspace, only the files the run itself wrote)."""
+        state = run['execution']['state']
+        if state not in TERMINAL_STATES:
+            raise ApiError(409, 'invalid_state', f'Only finished runs can be extended; this run is {state}')
+        return self._results_store(run), run['results']['bucket'], run['results']['prefix'] + ext.DATASET_DIR
+
+    @staticmethod
+    def _incremental(run: Run) -> bool:
+        return (run.get('workspace') or {}).get('mode') == 'incremental'
+
+    async def _provenance(self, run: Run) -> dict[str, Any] | None:
+        """The run's published outputs/provenance.json, or None if it has none."""
+        text = await self._storage.get_text(
+            self._results_store(run), run['results']['bucket'], run['results']['prefix'] + ws.PROVENANCE, MAX_PROVENANCE_BYTES
+        )
+        if text is None:
+            return None
+        value = json.loads(text)
+        if not isinstance(value, dict) or not isinstance(value.get('files'), dict):
+            raise ValueError('provenance.json has no files')
+        return value
+
+    async def _lineages(self, run: Run) -> list[ext.Lineage]:
+        store, bucket, root = self._parent_dataset(run)
+        try:
+            if not self._incremental(run):
+                return await ext.inspect_dataset(self._storage, store, bucket, root)
+            provenance = await self._provenance(run)
+            if provenance is None:
+                raise ApiError(
+                    409,
+                    'not_extendable',
+                    'The run did not publish its outputs completely',
+                    [f'no {_where({"store": store, "bucket": bucket}, run["results"]["prefix"] + ws.PROVENANCE)}'],
+                )
+
+            async def read(path: str, max_bytes: int) -> str | None:
+                where = ws.resolve(provenance, path)
+                return await self._storage.get_text(*where, max_bytes) if where else None
+
+            sizes = {p: e.get('size', 0) for p, e in provenance['files'].items() if isinstance(e, dict)}
+            return await ext.inspect_files(sizes, read)
+        except ApiError:
+            raise
+        except Exception:
+            log.exception('inspecting the outputs of run %s failed', run['id'])
+            raise ApiError(502, 'storage_unavailable', 'Could not read the run outputs from storage') from None
+
+    async def checkpoints(self, principal: Principal, id: str) -> dict[str, Any]:
+        """The resumable training checkpoints in a finished run's outputs."""
+        run = self.get(principal, id)
+        store, bucket, root = self._parent_dataset(run)
+        lineages = await self._lineages(run)
+        return {
+            'runId': id,
+            'workspace': (run.get('workspace') or {}).get('mode', 'full'),
+            'dataset': {'store': store, 'bucket': bucket, 'prefix': root},
+            'lineages': [l.view() for l in lineages],
+        }
+
+    async def extend(self, principal: Principal, id: str, request: dict[str, Any]) -> Run:
+        """Creates a draft run that forks or continues the training of finished run `id`.
+
+        The child's dataset is the parent's uploaded `outputs/dataset/`. It inherits the
+        parent's trainer, configs, assets, compute and results location, unless the
+        request overrides them, and gets one generated config overlay, layered last.
+        """
+        parent = self.get(principal, id)
+        lineages = await self._lineages(parent)
+        if not lineages:
+            store, bucket, root = self._parent_dataset(parent)
+            where = _where({'store': store, 'bucket': bucket}, f'{root}branches/')
+            raise ApiError(409, 'not_extendable', 'The run outputs contain no resumable checkpoints', [f'nothing under {where}'])
+        mode = request['mode']
+        try:
+            if mode == 'fork':
+                plan = ext.plan_fork(
+                    lineages,
+                    self._pick_lineage(lineages, request.get('lineage')),
+                    request['fromEpoch'],
+                    request['moreEpochs'],
+                    parent_run_id=id,
+                    artifact_label=request.get('artifactLabel'),
+                    run_name=request.get('runName'),
+                    max_moving_epochs=request.get('maxMovingEpochs'),
+                )
+            else:
+                plan = ext.plan_continue(lineages, parent_run_id=id)
+        except ext.NotExtendable as err:
+            raise _not_extendable(str(err)) from None
+
+        trainer = request.get('trainer') or parent['trainer']
+        incremental = self._incremental(parent)
+        if incremental and not ws.supports(trainer):
+            need = '.'.join(map(str, ws.MIN_VERSION))
+            raise _not_extendable(
+                f'the parent published its outputs incrementally, so the child needs {ws.TRAINER} {need} or newer'
+            )
+        if mode == 'fork' and (version := ext.trainer_version(trainer['key'])):
+            dist, number = version
+            if dist == ext.FORK_TRAINER and number < ext.FORK_MIN_VERSION:
+                need = '.'.join(map(str, ext.FORK_MIN_VERSION))
+                raise _not_extendable(f'forking needs {ext.FORK_TRAINER} {need} or newer; set a newer wheel as `trainer`')
+
+        # Keep the parent's configs, minus overlays this one replaces: a fork sets every
+        # key an earlier fork or continue did; a continue only replaces an earlier continue.
+        drop = None if mode == 'fork' else 'continue'
+        configs = [json.loads(json.dumps(e)) for e in config_entries(parent['config']) if not ext.is_overlay(e, drop)]
+        configs.append({'format': 'yaml', 'value': plan.overlay})
+        if len(configs) > MAX_CONFIGS:
+            raise _not_extendable(f'the parent has {len(configs) - 1} config layers; at most {MAX_CONFIGS - 1} leave room')
+
+        if incremental:
+            # The child restores the parent's workspace from its provenance (--parent-run),
+            # starting from the same base dataset and results location.
+            dataset = json.loads(json.dumps(parent['dataset']))
+            if request.get('destination') not in (None, parent['results'].get('location')):
+                raise _not_extendable("a child of an incremental run is written to its parent's results location")
+        else:
+            store, bucket, root = self._parent_dataset(parent)
+            dataset = {'store': store, 'bucket': bucket, 'prefix': root}
+        if mode == 'fork':
+            label = f'fork of {parent["name"]} at epoch {request["fromEpoch"]}, +{request["moreEpochs"]} epochs'
+        else:
+            label = f'continuation of {parent["name"]}'
+        inputs: dict[str, Any] = {
+            'name': request.get('name') or label[:128],
+            'trainer': json.loads(json.dumps(trainer)),
+            'dataset': dataset,
+            'config': configs,
+            'assets': json.loads(json.dumps(parent.get('assets', []))),
+            'compute': request.get('compute') or dict(parent['compute']),
+        }
+        destination = request.get('destination') or parent['results'].get('location')
+        if destination:
+            inputs['destination'] = destination
+        return await self.create(principal, inputs, plan.record)
+
+    @staticmethod
+    def _pick_lineage(lineages: list[ext.Lineage], wanted: str | None) -> ext.Lineage:
+        if wanted is not None:
+            match = [l for l in lineages if wanted in (l.checkpoint_dir, l.artifact_label)]
+            if not match:
+                names = ', '.join(l.artifact_label or l.checkpoint_dir for l in lineages)
+                raise _not_extendable(f'no lineage {wanted}; choose one of: {names}')
+            return match[0]
+        if len(lineages) > 1:
+            names = ', '.join(l.artifact_label or l.checkpoint_dir for l in lineages)
+            raise _not_extendable(f'the outputs hold several training histories; set lineage to one of: {names}')
+        return lineages[0]
+
+    # ---------------------------------------------------- publication and clades
+
+    def _awaits_publication(self, run: Run) -> bool:
+        return (
+            run['execution']['state'] in TERMINAL_STATES and self._incremental(run) and 'publication' not in run
+        )
+
+    async def _record_publication(self, id: str) -> None:
+        """Records a finished incremental run's provenance summary on it, and rewrites
+        the record of its clade. Retried by `reconcile` while storage is unreachable."""
+        run = self._store.get(id)
+        if not run or not self._awaits_publication(run):
+            return
+        try:
+            provenance = await self._provenance(run)
+            publication = ws.summarize(provenance) if provenance else {'state': 'missing'}
+        except ValueError as err:
+            publication = {'state': 'invalid', 'error': _message(err)}
+        except Exception:
+            log.exception('reading the provenance of run %s failed', id)
+            return
+        publication['checkedAt'] = now()
+
+        def record(r: Run) -> Run | None:
+            if 'publication' in r:
+                return None
+            r['publication'] = publication  # type: ignore[typeddict-item]
+            return r
+
+        self._store.update(id, record)
+        if clade := publication.get('clade'):
+            await self._write_clade(clade)
+
+    async def _write_clade(self, clade: str) -> None:
+        """Writes `clades/<anchor>/clade.json` under the anchor's results root, which
+        the trainer reads to prefetch the caches the clade uses."""
+        members = [r for r in self._store.list_clade(clade) if r.get('publication', {}).get('state') == 'published']
+        if not members:
+            return
+        anchor = next((r for r in members if r['id'] == clade), members[0])
+        try:
+            store, bucket, root = ws.parse_store_id(anchor['workspace']['results'])  # type: ignore[typeddict-item]
+            key = f'{root}{ws.CLADES_DIR}{clade}/{ws.CLADE_RECORD}'
+            body = json.dumps(ws.clade_record(clade, members), indent=2) + '\n'
+            await self._storage.put_object(store, bucket, key, body, 'application/json')
+        except Exception:
+            log.exception('writing the record of clade %s failed', clade)
+
+    def clade(self, principal: Principal, id: str) -> dict[str, Any]:
+        """The clade run `id` belongs to: its anchor, published members and the caches they use."""
+        run = self.get(principal, id)
+        clade = (run.get('publication') or {}).get('clade')
+        members = [r for r in self._store.list_clade(clade) if r['publication'].get('state') == 'published'] if clade else []
+        if not members:
+            raise ApiError(404, 'not_found', 'The run belongs to no clade: it has no published incremental outputs')
+        return ws.clade_record(clade, members)
 
     # ---------------------------------------------------------------- results
 

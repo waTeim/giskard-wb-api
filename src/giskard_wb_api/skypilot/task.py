@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import Config
-from ..runs.model import ObjectRef, Run
+from ..runs.model import ObjectRef, Run, Workspace
 
 
 @dataclass(frozen=True)
@@ -52,11 +52,37 @@ def job_name(config: Config, run_id: str) -> str:
 # come from GISKARD_S3_<STORE>_* environment variables (the keys as SkyPilot
 # secrets). Transfers go through one transfer manager per call, so concurrent
 # object transfers share the bandwidth cap; each transfer reports its throughput.
+#
+# `s3.py fileops stat|read|create <store id> <key> [...]` implements giskard_trainer's
+# file-operation contract (0.7.1+, docs/lambda_workspace.md): a store id is
+# `<store>:<bucket>[/<prefix>]` and the key is relative to it. Only the reply goes
+# to stdout; diagnostics go to stderr.
+# - stat: JSON `{"size", "sha256"}` or `null`. The digest is the `sha256` metadata
+#   that `create` stores, or null when the object has none.
+# - read: the object's bytes, fetched as parallel ranged GETs pinned to one ETag.
+# - create: checks the source's size and SHA-256, then writes the object only if the
+#   key is absent (If-None-Match for single-part puts; a check before and after the
+#   upload for multipart ones). Replies `created`, `existing` (same size and digest)
+#   or `conflict`.
 S3_HELPER = r'''
-import os, sys, time, boto3
+import collections, hashlib, itertools, json, os, re, sys, time, boto3
+from concurrent.futures import ThreadPoolExecutor
 from botocore.config import Config
+from botocore.exceptions import ClientError
 from boto3.s3.transfer import TransferConfig, create_transfer_manager
-op, store, bucket, *args = sys.argv[1:]
+argv = sys.argv[1:]
+FILEOPS = argv[:1] == ["fileops"]
+if FILEOPS:
+    op, ident, rel, *args = argv[1:]
+    m = re.fullmatch(r"([a-z][a-z0-9_]{0,31}):([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(?:/(.+))?", ident)
+    if not m or not rel or rel.startswith("/") or ".." in rel.split("/"):
+        sys.exit(f"invalid store id or key: {ident} {rel}")
+    store, bucket, base = m.groups()
+    key = base.strip("/") + "/" + rel if base and base.strip("/") else rel
+    op = "fileops-" + op
+else:
+    op, store, bucket, *args = argv
+log = sys.stderr if FILEOPS else sys.stdout
 env = lambda name, default=None: os.environ.get("GISKARD_S3_" + store.upper() + "_" + name, default)
 s3 = boto3.client("s3", endpoint_url=env("ENDPOINT"), region_name=env("REGION", "us-east-1"),
                   aws_access_key_id=env("ACCESS_KEY"), aws_secret_access_key=env("SECRET_KEY"),
@@ -72,12 +98,13 @@ def report(verb, count, size, started):
     secs = max(time.time() - started, 0.001)
     cap = f", capped at {max_bps * 8 / 1e6:.0f} Mbit/s" if max_bps else ""
     print(f"[giskard] {verb} {count} objects, {size / 1e6:.1f} MB in {secs:.1f} s "
-          f"({size * 8 / secs / 1e6:.0f} Mbit/s{cap}) [{store}:{bucket}]", flush=True)
-def transfer(verb, jobs):
+          f"({size * 8 / secs / 1e6:.0f} Mbit/s{cap}) [{store}:{bucket}]", file=log, flush=True)
+def transfer(verb, jobs, extra=None):
     started, size = time.time(), sum(j[-1] for j in jobs)
     tm = manager()
     try:
-        futures = [(tm.download(bucket, a, b) if verb == "downloaded" else tm.upload(a, bucket, b)) for a, b, _ in jobs]
+        futures = [(tm.download(bucket, a, b) if verb == "downloaded" else tm.upload(a, bucket, b, extra_args=extra))
+                   for a, b, _ in jobs]
         for f in futures:
             f.result()
     finally:
@@ -114,6 +141,93 @@ elif op == "put-dir":
     transfer("uploaded", jobs)
 elif op == "put-text":
     s3.put_object(Bucket=bucket, Key=args[0], Body=args[1].encode())
+elif op.startswith("fileops-"):
+    PART = 64 << 20
+    def head():
+        try:
+            return s3.head_object(Bucket=bucket, Key=key)
+        except ClientError as err:
+            if err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+                return None
+            raise
+    def digest(h):
+        value = (h.get("Metadata") or {}).get("sha256", "")
+        return value if re.fullmatch("[a-f0-9]{64}", value) else None
+    def hash_stream(read):
+        h, n = hashlib.sha256(), 0
+        while chunk := read(8 << 20):
+            h.update(chunk)
+            n += len(chunk)
+        return n, h.hexdigest()
+    def match(h, size, sha):
+        """`existing` if the stored object has this size and digest, else `conflict`."""
+        if h["ContentLength"] != size:
+            return "conflict"
+        stored = digest(h)
+        if stored is None:  # written without our metadata: hash its bytes
+            stored = hash_stream(s3.get_object(Bucket=bucket, Key=key, IfMatch=h["ETag"])["Body"].read)[1]
+        return "existing" if stored == sha else "conflict"
+    if op == "fileops-stat":
+        h = head()
+        print(json.dumps(None if h is None else {"size": h["ContentLength"], "sha256": digest(h)}))
+    elif op == "fileops-read":
+        h = head()
+        if h is None:
+            sys.exit(f"not found: {bucket}/{key}")
+        size, etag, out = h["ContentLength"], h["ETag"], sys.stdout.buffer
+        def part(start):
+            end = min(start + PART, size) - 1
+            for attempt in range(4):
+                try:
+                    body = s3.get_object(Bucket=bucket, Key=key, Range=f"bytes={start}-{end}", IfMatch=etag)["Body"].read()
+                    if len(body) == end - start + 1:
+                        return body
+                    raise IOError(f"short read at {start}")
+                except Exception as err:  # connection or stream errors; a changed object (412) is final
+                    if attempt == 3 or isinstance(err, ClientError):
+                        raise
+                    print(f"[giskard] retrying read of {key} at {start}: {err}", file=sys.stderr, flush=True)
+                    time.sleep(2 ** attempt)
+        started, done = time.time(), 0
+        with ThreadPoolExecutor(8) as pool:
+            starts = iter(range(0, size, PART))
+            pending = collections.deque(pool.submit(part, s) for s in itertools.islice(starts, 8))
+            while pending:
+                body = pending.popleft().result()
+                out.write(body)
+                done += len(body)
+                if max_bps and done / max_bps > time.time() - started:
+                    time.sleep(done / max_bps - (time.time() - started))
+                if (nxt := next(starts, None)) is not None:
+                    pending.append(pool.submit(part, nxt))
+        out.flush()
+        if size > PART:
+            report("downloaded", 1, size, started)
+    elif op == "fileops-create":
+        source, size, sha = args[0], int(args[1]), args[2]
+        with open(source, "rb") as f:
+            if hash_stream(f.read) != (size, sha):
+                sys.exit(f"source {source} does not have the stated size and SHA-256")
+        h = head()
+        if h is not None:
+            print(match(h, size, sha))
+            sys.exit(0)
+        if size <= PART:
+            try:
+                with open(source, "rb") as f:
+                    s3.put_object(Bucket=bucket, Key=key, Body=f, Metadata={"sha256": sha}, IfNoneMatch="*")
+            except ClientError as err:
+                if err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") not in (409, 412):
+                    raise
+                h = head()  # another writer won
+                print(match(h, size, sha) if h else "conflict")
+                sys.exit(0)
+        else:
+            transfer("uploaded", [(source, key, size)], {"Metadata": {"sha256": sha}})
+        h = head()
+        print("created" if h and h["ContentLength"] == size and digest(h) == sha else "conflict")
+    else:
+        sys.exit(f"unknown op {op}")
 else:
     sys.exit(f"unknown op {op}")
 '''
@@ -135,6 +249,9 @@ cat > "$G/s3.py" <<'GISKARD_S3_HELPER'
     + S3_HELPER.strip()
     + r'''
 GISKARD_S3_HELPER
+# The file-operation executable giskard_trainer 0.7.1+ calls for incremental workspaces.
+printf '#!/bin/sh\nexec "%s" "%s" fileops "$@"\n' "$G/tools/bin/python" "$G/s3.py" > "$G/file-ops"
+chmod +x "$G/file-ops"
 WHEEL="$G/wheel/$(basename -- "$GISKARD_TRAINER_KEY")"
 rm -f "$G"/wheel/*.whl
 "$G/tools/bin/python" "$G/s3.py" get "$GISKARD_TRAINER_STORE" "$GISKARD_TRAINER_BUCKET" "$GISKARD_TRAINER_KEY" "$WHEEL"
@@ -222,12 +339,33 @@ if stop_requested; then
   exit 0
 fi
 
-echo "[giskard] downloading dataset"
-if [ "$GISKARD_DATASET_KIND" = "prefix" ]; then
-  python "$S3" get-prefix "$GISKARD_DATASET_STORE" "$GISKARD_DATASET_BUCKET" "$GISKARD_DATASET_PATH" "$W/data" || exit 1
+# Incremental workspace (giskard_trainer 0.7.1+): the trainer stages its verified inputs and
+# publishes only new files itself, through the file-operation executable. Otherwise the job
+# downloads the whole dataset now and uploads the whole output directory at the end.
+INCREMENTAL=0
+[ "${GISKARD_WORKSPACE_MODE:-full}" = incremental ] && INCREMENTAL=1
+if [ "$INCREMENTAL" = 1 ]; then
+  export GISKARD_FILE_OPS="$HOME/giskard/file-ops"
+  unset GISKARD_DATASET_DIR
+  rmdir "$W/data"
+  echo "[giskard] incremental workspace: base $GISKARD_BASE_STORE_ID, cache $GISKARD_CACHE_STORE_ID," \
+    "results $GISKARD_RESULTS_STORE_ID${GISKARD_PARENT_RUN_ID:+, parent run $GISKARD_PARENT_RUN_ID}"
+  WORKSPACE_ARGS=(--base-store "$GISKARD_BASE_STORE_ID" --cache-store "$GISKARD_CACHE_STORE_ID"
+    --results-store "$GISKARD_RESULTS_STORE_ID" --run-id "$GISKARD_RUN_ID" --file-ops "$GISKARD_FILE_OPS")
+  TRAINER_ARGS=("${WORKSPACE_ARGS[@]}" --exit-record "$W/exit-record.json")
+  [ -n "${GISKARD_PARENT_RUN_ID:-}" ] && TRAINER_ARGS+=(--parent-run "$GISKARD_PARENT_RUN_ID")
 else
-  python "$S3" get "$GISKARD_DATASET_STORE" "$GISKARD_DATASET_BUCKET" "$GISKARD_DATASET_PATH" "$W/data/$(basename -- "$GISKARD_DATASET_PATH")" || exit 1
+  echo "[giskard] downloading dataset"
+  if [ "$GISKARD_DATASET_KIND" = "prefix" ]; then
+    python "$S3" get-prefix "$GISKARD_DATASET_STORE" "$GISKARD_DATASET_BUCKET" "$GISKARD_DATASET_PATH" "$W/data" || exit 1
+  else
+    python "$S3" get "$GISKARD_DATASET_STORE" "$GISKARD_DATASET_BUCKET" "$GISKARD_DATASET_PATH" "$W/data/$(basename -- "$GISKARD_DATASET_PATH")" || exit 1
+  fi
+  TRAINER_ARGS=(--dataset "$GISKARD_DATASET_DIR")
 fi
+# Why the job stopped the trainer, for the trainer's own exit record (rewritten before SIGTERM).
+exit_record() { printf '{"stopRequested": %s, "runtimeLimitReached": %s}\n' "$1" "$2" > "$W/exit-record.json"; }
+exit_record false false
 mkdir -p "$W/configs"
 # Assets GISKARD_ASSET_1_* .. GISKARD_ASSET_<COUNT>_*: files the configs refer to, kept under
 # their own names next to the configs (so relative paths in a config resolve).
@@ -249,7 +387,10 @@ done
 if [ "$GISKARD_CONFIG_COUNT" = 1 ]; then export GISKARD_CONFIG_PATH="$W/configs/$GISKARD_CONFIG_1_FILE"; fi
 
 echo "[giskard] starting trainer: python -m $GISKARD_ENTRYPOINT ${CONFIG_ARGS[*]}"
-python -m "$GISKARD_ENTRYPOINT" --dataset "$GISKARD_DATASET_DIR" "${CONFIG_ARGS[@]}" --output "$GISKARD_OUTPUT_DIR" &
+# GISKARD_RESULTS_STORE names the results store for this script's helper, but giskard_trainer
+# 0.7.1+ reads the same variable as its --results-store (which switches on incremental mode),
+# so the trainer gets it empty.
+GISKARD_RESULTS_STORE= python -m "$GISKARD_ENTRYPOINT" "${TRAINER_ARGS[@]}" "${CONFIG_ARGS[@]}" --output "$GISKARD_OUTPUT_DIR" &
 PID=$!
 START=$SECONDS
 STOPPED=0
@@ -263,9 +404,11 @@ while kill -0 "$PID" 2>/dev/null; do
   if [ $((SECONDS - START)) -ge "$GISKARD_MAX_RUNTIME_SECONDS" ]; then
     echo "[giskard] runtime limit reached; sending SIGTERM to trainer (grace $GISKARD_STOP_GRACE_SECONDS s)"
     LIMIT=1
+    exit_record false true
   elif stop_requested; then
     echo "[giskard] stop requested; sending SIGTERM to trainer (grace $GISKARD_STOP_GRACE_SECONDS s)"
     STOPPED=1
+    exit_record true false
   else
     continue
   fi
@@ -278,11 +421,28 @@ RC=$?
 [ -n "$KILLER" ] && kill "$KILLER" 2>/dev/null
 echo "[giskard] trainer exited with code $RC"
 
-echo "[giskard] uploading outputs"
-python "$S3" put-dir "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$W/output" "$GISKARD_RESULTS_PREFIX"
-UPLOAD_RC=$?
-python "$S3" put-text "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$GISKARD_CONTROL_PREFIX"exit.json \
-  "{\"exitCode\": $RC, \"stopRequested\": $STOPPED, \"runtimeLimitReached\": $LIMIT, \"uploadExitCode\": $UPLOAD_RC}" || true
+EXIT_JSON="{\"exitCode\": $RC, \"stopRequested\": $STOPPED, \"runtimeLimitReached\": $LIMIT, \"uploadExitCode\": %s}"
+if [ "$INCREMENTAL" = 1 ]; then
+  # The trainer publishes as it exits; provenance.json, written last, marks a complete publication.
+  # After a hard kill or a failed publication, retry it from the job disk (same immutable keys).
+  published() { python "$S3" exists "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "${GISKARD_RESULTS_PREFIX}provenance.json"; }
+  if ! published && [ -f "$W/output/inputs/provenance.json" ]; then
+    echo "[giskard] outputs not published; retrying the publication"
+    GISKARD_RESULTS_STORE= python -m train.lambda_workspace publish "${WORKSPACE_ARGS[@]}" \
+      --output "$GISKARD_OUTPUT_DIR" --exit-code "$RC" --exit-record "$W/exit-record.json"
+  fi
+  if published; then UPLOAD_RC=0; else UPLOAD_RC=1; fi
+  # The trainer writes control/exit.json when it publishes; write one only if it could not.
+  python "$S3" exists "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$GISKARD_CONTROL_PREFIX"exit.json ||
+    python "$S3" put-text "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$GISKARD_CONTROL_PREFIX"exit.json \
+      "$(printf "$EXIT_JSON" "$UPLOAD_RC")" || true
+else
+  echo "[giskard] uploading outputs"
+  python "$S3" put-dir "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$W/output" "$GISKARD_RESULTS_PREFIX"
+  UPLOAD_RC=$?
+  python "$S3" put-text "$GISKARD_RESULTS_STORE" "$GISKARD_RESULTS_BUCKET" "$GISKARD_CONTROL_PREFIX"exit.json \
+    "$(printf "$EXIT_JSON" "$UPLOAD_RC")" || true
+fi
 
 if [ "$LIMIT" = 1 ]; then echo "[giskard] training exceeded the runtime limit"; exit 124; fi
 if [ "$STOPPED" = 1 ] && { [ "$RC" = 0 ] || [ "$RC" = 143 ]; }; then RC=0; fi
@@ -299,14 +459,19 @@ def _config_file(index: int, key: str) -> str:
 
 
 def build_task(
-    config: Config, run: Run, config_objects: list[ObjectRef], assets: list[ObjectRef] = ()  # type: ignore[assignment]
+    config: Config,
+    run: Run,
+    config_objects: list[ObjectRef],
+    assets: list[ObjectRef] = (),  # type: ignore[assignment]
+    workspace: Workspace | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Returns the job name and the SkyPilot task (YAML-config form).
 
     `config_objects` are where the job reads its training configs, in the order they
     are applied: uploaded copies of inline config, or the referenced objects. `assets`
     are downloaded next to them under their own base names. Only the stores this run
-    uses get their endpoint and (job) credentials passed to the job.
+    uses get their endpoint and (job) credentials passed to the job. An incremental
+    `workspace` (runs/workspace.py) has the trainer stage and publish through its store ids.
     """
     if not config_objects:
         raise ValueError('a run needs at least one config')
@@ -341,6 +506,18 @@ def build_task(
             f'GISKARD_ASSET_{i}_KEY': obj['key'],
             f'GISKARD_ASSET_{i}_FILE': obj['key'].rsplit('/', 1)[-1],
         }
+    workspace_envs: dict[str, str] = {'GISKARD_WORKSPACE_MODE': 'full'}
+    if workspace and workspace['mode'] == 'incremental':
+        workspace_envs = {
+            'GISKARD_WORKSPACE_MODE': 'incremental',
+            'GISKARD_BASE_STORE_ID': workspace['base'],
+            'GISKARD_CACHE_STORE_ID': workspace['cache'],
+            'GISKARD_RESULTS_STORE_ID': workspace['results'],
+        }
+        if parent := workspace.get('parentRun'):
+            workspace_envs['GISKARD_PARENT_RUN_ID'] = parent
+        # The trainer reaches every store its ids name through the file-operation helper.
+        used_stores |= {ident.split(':', 1)[0] for ident in (workspace['base'], workspace['cache'], workspace['results'])}
     store_secrets: dict[str, str] = {}
     for store_name in sorted(used_stores):
         store = config.store(store_name)
@@ -383,6 +560,7 @@ def build_task(
             'GISKARD_STOP_GRACE_SECONDS': str(config.stop_grace_seconds),
             'GISKARD_TORCH_BACKEND': config.sky.torch_backend,
             'GISKARD_TRAINER_REQUIREMENTS': ';'.join(config.sky.trainer_requirements),
+            **workspace_envs,
         },
         'secrets': store_secrets,
         'setup': SETUP_SCRIPT,

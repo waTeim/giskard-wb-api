@@ -114,6 +114,12 @@ class FakeStorage:
             raise RuntimeError('storage down')
         self.objects[f'{store}:{bucket}/{key}'] = body
 
+    async def get_text(self, store: str, bucket: str, key: str, max_bytes: int) -> str | None:
+        body = self.objects.get(f'{store}:{bucket}/{key}')
+        if body is not None and len(body.encode()) > max_bytes:
+            raise ValueError('too large')
+        return body
+
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
         return f'https://{store}.example.com/{bucket}/{key}?X-Amz-Expires={ttl_seconds}&X-Amz-Signature=sig'
 
