@@ -14,6 +14,8 @@ from .configs.routes import config_router
 from .configs.service import ConfigService
 from .errors import ApiError
 from .options import options_router
+from .imports.routes import import_router
+from .imports.service import ImportService
 from .runs.routes import run_router
 from .runs.service import RunService
 
@@ -25,7 +27,12 @@ def _validation_details(err: ValidationError | RequestValidationError) -> list[d
 
 
 def build_app(
-    config: Config, authenticator: Authenticator, service: RunService, configs: ConfigService, lifespan=None
+    config: Config,
+    authenticator: Authenticator,
+    service: RunService,
+    configs: ConfigService,
+    imports: ImportService,
+    lifespan=None,
 ) -> FastAPI:
     # No generated docs: the API is described in README.md, and /docs would be unauthenticated.
     app = FastAPI(title='giskard-wb-api', docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -76,5 +83,6 @@ def build_app(
 
     app.include_router(run_router(service, config))
     app.include_router(config_router(configs, config))
+    app.include_router(import_router(imports, config))
     app.include_router(options_router(config, service.storage))
     return app

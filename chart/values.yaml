@@ -64,6 +64,7 @@ config:
     allowed_dataset_locations: []   # required, e.g. [giskard-datasets]
     allowed_config_locations: []
     results_location: ""            # required, e.g. giskard-results/runs
+    staging_locations: []           # optional, e.g. [minio:giskard-staging]; enables /api/imports (docs/imports.md)
     presign_ttl_seconds: 900
 
   runs:

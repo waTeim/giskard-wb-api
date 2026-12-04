@@ -9,7 +9,10 @@ recorded in provenance and so must mean the same on every node:
 - results: the root of the results location, under which the trainer writes
   `runs/<id>/...` and reads `clades/<anchor>/clade.json`. So a results location's
   prefix must end in `runs/`;
-- cache: `cache/` under that root, the shared content-addressed cache store.
+- cache: `cache/<base store>/<base bucket>/<base prefix>/` under that root, the cache store
+  of that one base. The trainer keys a cache store by dataset fingerprint only, and two
+  bases can share a fingerprint (same vroot.h5) yet hold different caches under the same
+  names, so each base gets its own store and never sees another base's caches.
 
 A run gets an incremental workspace when its trainer is giskard_trainer 0.7.1 or newer,
 its dataset is a sealed prefix and its results location has the layout above. Every
@@ -29,6 +32,9 @@ MIN_VERSION = (0, 7, 1)
 # The first version with --publish-caches-early: each finished cache is published as soon as
 # it is built, so a run that is stopped or killed still leaves its caches to the next one.
 EARLY_CACHE_VERSION = (0, 7, 2)
+# The first version that publishes indexed archives (checkpoint windows, final state, reports,
+# logs) and so the first that can continue or fork a run published that way.
+ARCHIVE_VERSION = (0, 9, 0)
 MANIFEST = 'trainer-artifacts.json'
 PROVENANCE = 'provenance.json'
 RUNS_DIR = 'runs/'
@@ -37,6 +43,11 @@ CLADES_DIR = 'clades/'
 CLADE_RECORD = 'clade.json'
 
 _STORE_ID_RE = re.compile(r'^([a-z][a-z0-9_]{0,31}):([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(?:/(.+))?$')
+
+
+def cache_prefix(root: str, store: str, bucket: str, prefix: str) -> str:
+    """The prefix, under the results root, of the cache store of the base `store:bucket/prefix`."""
+    return f'{root}{CACHE_DIR}{store}/{bucket}/{prefix.strip("/")}/'
 
 
 def store_id(store: str, bucket: str, prefix: str = '') -> str:
@@ -69,6 +80,28 @@ def publishes_caches_early(trainer: dict[str, Any]) -> bool:
     """Whether the trainer can publish each cache as soon as it is built."""
     version = trainer_version(trainer['key'])
     return supports(trainer) and version is not None and version[1] >= EARLY_CACHE_VERSION
+
+
+def reads_archives(trainer: dict[str, Any]) -> bool:
+    """Whether the trainer can stage a parent published as indexed archives."""
+    version = trainer_version(trainer['key'])
+    return supports(trainer) and version is not None and version[1] >= ARCHIVE_VERSION
+
+
+def logical_files(index: dict[str, Any]) -> dict[str, int]:
+    """Path -> size of every file of a published workspace, from its provenance or inventory.
+
+    Since giskard_trainer 0.9.0 most files are members of indexed tar archives:
+    `files[archive].members[path]` gives a member's size, SHA-256 and offset, and
+    `archiveMembers[path]` the archive currently holding each path. Members are listed by
+    their own paths; the archives themselves are left out."""
+    files = index.get('files') or {}
+    out = {p: e.get('size', 0) for p, e in files.items() if isinstance(e, dict) and 'members' not in e}
+    for path, archive in (index.get('archiveMembers') or {}).items():
+        member = ((files.get(archive) or {}).get('members') or {}).get(path)
+        if isinstance(member, dict):
+            out[path] = member.get('size', 0)
+    return out
 
 
 def results_root(run: dict[str, Any]) -> str | None:
@@ -118,6 +151,8 @@ def summarize(provenance: dict[str, Any]) -> dict[str, Any]:
         'lineages': list(provenance.get('lineages') or []),
         'environment': provenance.get('environment'),
         'anchorEnvironment': provenance.get('anchorEnvironment'),
+        # 'archives' once any of the workspace's files are archive members (trainer 0.9.0+).
+        'layout': 'archives' if provenance.get('archiveMembers') else 'files',
     }
 
 

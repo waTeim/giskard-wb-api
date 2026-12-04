@@ -403,7 +403,7 @@ class RunService:
     async def _plan_workspace(self, run: Run) -> dict[str, Any]:
         """The run's workspace (see workspace.py): incremental if its trainer, dataset and
         results location allow it, else full. A child of an incremental run must be
-        incremental too, with the same base and results stores, since its parent's
+        incremental too, with the same base, cache and results stores, since its parent's
         outputs hold only the parent's own files."""
         parent_id = (run.get('extension') or {}).get('parentRunId')
         parent = self._store.get(parent_id) if parent_id else None
@@ -430,7 +430,7 @@ class RunService:
         plan = {
             'mode': 'incremental',
             'base': ws.store_id(store, dataset['bucket'], dataset['prefix']),
-            'cache': ws.store_id(results_store, bucket, root + ws.CACHE_DIR),
+            'cache': ws.store_id(results_store, bucket, ws.cache_prefix(root, store, dataset['bucket'], dataset['prefix'])),
             'results': ws.store_id(results_store, bucket, root),
         }
         if ws.publishes_caches_early(run['trainer']):
@@ -439,6 +439,10 @@ class RunService:
             for key, what in (('base', 'dataset'), ('results', 'results location')):
                 if plan[key] != parent_ws.get(key):
                     raise RuntimeError(f'a child of an incremental run must use its {what} ({parent_ws.get(key)})')
+            # The parent's provenance names its cache store, and the trainer resolves only
+            # files from the child's own one, so a child keeps its parent's (which may be
+            # the pre-0.4.3 fingerprint-only store `<root>cache`).
+            plan['cache'] = parent_ws['cache']
             plan['parentRun'] = parent_id
         return plan
 
@@ -771,8 +775,7 @@ class RunService:
                 where = ws.resolve(provenance, path)
                 return await self._storage.get_text(*where, max_bytes) if where else None
 
-            sizes = {p: e.get('size', 0) for p, e in provenance['files'].items() if isinstance(e, dict)}
-            return await ext.inspect_files(sizes, read)
+            return await ext.inspect_files(ws.logical_files(provenance), read)
         except ApiError:
             raise
         except Exception:
@@ -829,6 +832,9 @@ class RunService:
             raise _not_extendable(
                 f'the parent published its outputs incrementally, so the child needs {ws.TRAINER} {need} or newer'
             )
+        if incremental and (parent.get('publication') or {}).get('layout') == 'archives' and not ws.reads_archives(trainer):
+            need = '.'.join(map(str, ws.ARCHIVE_VERSION))
+            raise _not_extendable(f'the parent published its outputs as archives, so the child needs {ws.TRAINER} {need} or newer')
         if mode == 'fork' and (version := ext.trainer_version(trainer['key'])):
             dist, number = version
             if dist == ext.FORK_TRAINER and number < ext.FORK_MIN_VERSION:
@@ -881,6 +887,37 @@ class RunService:
             names = ', '.join(l.artifact_label or l.checkpoint_dir for l in lineages)
             raise _not_extendable(f'the outputs hold several training histories; set lineage to one of: {names}')
         return lineages[0]
+
+    # ------------------------------------------------------------------ imports
+
+    def find(self, id: str) -> Run | None:
+        return self._store.get(id)
+
+    async def validate_inputs(self, inputs: dict[str, Any]) -> None:
+        """Checks a run definition as `create` does, resolving each reference's store."""
+        await self._validate_inputs(inputs)
+
+    def results_at(self, destination: str | None, id: str) -> dict[str, str]:
+        return self._results_at(destination, id)
+
+    async def provenance(self, run: Run) -> dict[str, Any] | None:
+        return await self._provenance(run)
+
+    async def add_imported(self, run: Run) -> Run:
+        """Stores a finished run whose outputs an import published, and records its
+        publication and clade from the provenance.json the import wrote. Its saved configs
+        are locked, as a started run's are: they're what the run was trained with."""
+        self._store.insert(run)
+
+        def lock(r: Run) -> Run | None:
+            saved = [e['configId'] for e in config_entries(r['config']) if 'configId' in e]
+            if missing := self._configs.lock_for_run(saved, r['id']):
+                raise RuntimeError(f'saved configs {", ".join(missing)} do not exist')
+            return None
+
+        self._store.update(run['id'], lock)
+        await self._record_publication(run['id'])
+        return self._store.get(run['id']) or run
 
     # ---------------------------------------------------- publication and clades
 

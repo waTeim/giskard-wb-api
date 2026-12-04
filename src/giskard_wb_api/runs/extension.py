@@ -9,7 +9,7 @@ and where it is stored, and a child names the parent run instead. Either way the
 gets the parent's config layers and one generated overlay, layered last.
 
 This is the only part of the workbench that knows the giskard-trainer's JEPA
-layout and config keys (see docs/jepa_run_extension.md and docs/RUN_EXTENSION.md):
+layout and config keys (see docs/jepa_run_extension.md and docs/run_extension.md):
 
 - `branches/<label>_jepa_k<K>.refresh_checkpoints/jepa.resume_epoch_NNNN.ckpt`:
   end-of-epoch training state, one per epoch; `jepa.resume.latest.ckpt` is the newest.

@@ -23,7 +23,7 @@ run workspace                <output>/dataset = base files + caches + run artifa
         │
         ▼
 published outputs            runs/<id>/outputs/{dataset/<new files>, provenance.json}
-                             cache/<fingerprint>/context_cache/<shared caches>
+                             cache/<base>/<fingerprint>/context_cache/<caches>
                              clades/<anchor>/clade.json
 ```
 
@@ -112,7 +112,8 @@ take part in key derivation, so a release can say whether it invalidates caches?
 
 1. **Local:** the file is already in `<output>/dataset/context_cache/`, either staged or built
    earlier in this run.
-2. **Shared:** `cache/<fingerprint>/context_cache/<name>` in the cache store. Used only if the
+2. **Shared:** `<fingerprint>/context_cache/<name>` in the cache store, which the workbench
+   gives each base its own of (workbench 0.4.3). Used only if the
    object has a `sha256`; a missing sha256 is logged and the lookup falls back to the base.
 3. **Base inventory:** `context_cache/<name>` listed in the base's `trainer-artifacts.json`.
 4. **Miss:** the builder builds the cache and calls `cache_io.used(path, built=True)`.
@@ -140,7 +141,7 @@ Every workbench run with trainer 0.7.2 or newer gets this flag (workbench 0.4.1)
 |---|---|
 | `inherited` | Already in the base or an ancestor's outputs. Recorded with its `from`, not uploaded. |
 | `reusedCache` | Fetched from the shared cache. Recorded, not uploaded. |
-| `newCache` | Built by this run. Uploaded once to `cache/<fingerprint>/context_cache/` with an immutable create. A conflict keeps the existing object, and the run's copy is kept private. |
+| `newCache` | Built by this run. Uploaded once to `<cache store>/<fingerprint>/context_cache/` with an immutable create. A conflict keeps the existing object, and the run's copy is kept private. |
 | `runArtifact` | Checkpoints, models and reports. Uploaded to `runs/<id>/outputs/dataset/`. |
 
 `outputs/provenance.json` is written last. It maps every workspace path to its origin and holds
@@ -164,9 +165,10 @@ workbench reads it to fill in `publication` and to rewrite `clades/<anchor>/clad
 5. **Seeded record.** We seeded the record written by 0.6.0 run `67dd6e18`, 4,522 bytes with no
    `producer_environment`. The answers doc used the producer's 4,719-byte record. Are both
    equally valid inputs to `read_stage_b_verification`? The command accepted ours.
-6. **Fingerprint scope.** The shared store is keyed only by `dataset_fingerprint`. Could two bases
-   with the same fingerprint but different `context_cache/` contents produce conflicting
-   `newCache` uploads? Is that the intended reason for immutable create and keep-the-winner?
+6. **Fingerprint scope.** The shared store is keyed only by `dataset_fingerprint`. T40 and T41
+   share a fingerprint but hold different bytes under the same cache names, so the workbench now
+   gives each base its own cache store (0.4.3). Should the trainer key caches by base, not
+   fingerprint, or include the context in the fingerprint?
 7. **One stored copy per cache.** Today a cache can exist in the base's `context_cache/`, in the
    shared store and in full-copy run outputs. Can the trainer guarantee it never publishes a
    `newCache` that is equivalent to a stored one under another name, the way a portable Stage B

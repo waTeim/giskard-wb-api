@@ -8,12 +8,14 @@ boto3 is synchronous, so every network call runs in a worker thread.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+import hashlib
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 import boto3
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config as BotoConfig
 from botocore.exceptions import ClientError
 
@@ -26,6 +28,41 @@ class StoredObject:
     size: int
     last_modified: datetime | None = None
     etag: str | None = None
+
+
+@dataclass(frozen=True)
+class FileRecord:
+    """An object's size and SHA-256, as the trainer's inventories record them."""
+
+    size: int
+    sha256: str
+
+
+# Streamed copies between stores. A streamed source can't be re-read, so boto3 buffers
+# each part in memory: 4 parts of 32 MiB (about 128 MiB) keep a copy well inside the
+# server's memory limit, and allow objects up to 320 GB (10,000 parts).
+_COPY = TransferConfig(multipart_threshold=32 << 20, multipart_chunksize=32 << 20, max_concurrency=4)
+_COPY.max_in_memory_upload_chunks = 4  # an s3transfer setting boto3's constructor doesn't take
+_READ = 8 << 20
+
+
+class _HashingReader:
+    """A file-like view of a streaming body that hashes and counts what is read."""
+
+    def __init__(self, body, progress: Callable[[int], None] | None):
+        self._body = body
+        self._progress = progress
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self._body.read(n if n is not None and n >= 0 else None)
+        if chunk:
+            self.digest.update(chunk)
+            self.size += len(chunk)
+            if self._progress:
+                self._progress(self.size)
+        return chunk
 
 
 @dataclass(frozen=True)
@@ -70,6 +107,29 @@ class ObjectStorage(Protocol):
 
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str: ...
 
+    async def head(self, store: str, bucket: str, key: str) -> StoredObject | None:
+        """The object's size, or None if it doesn't exist."""
+        ...
+
+    async def hash_object(self, store: str, bucket: str, key: str) -> FileRecord:
+        """Reads the whole object and returns its size and SHA-256."""
+        ...
+
+    async def copy_between(
+        self,
+        source: tuple[str, str, str],
+        target: tuple[str, str, str],
+        sha256: str | None = None,
+        progress: Callable[[int], None] | None = None,
+    ) -> FileRecord:
+        """Streams object `source` (store, bucket, key) to `target`, hashing it on the way.
+        With `sha256`, the target gets it as `sha256` metadata, and a copy whose content
+        differs is deleted and raises ValueError. `progress` gets the bytes copied so far
+        (from a worker thread)."""
+        ...
+
+    async def delete_object(self, store: str, bucket: str, key: str) -> None: ...
+
 
 class S3Storage:
     """ObjectStorage over the configured stores, one S3Store each."""
@@ -103,6 +163,25 @@ class S3Storage:
 
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
         return self._get(store).presign_get(bucket, key, ttl_seconds)
+
+    async def head(self, store: str, bucket: str, key: str) -> StoredObject | None:
+        return await asyncio.to_thread(self._get(store).head, bucket, key)
+
+    async def hash_object(self, store: str, bucket: str, key: str) -> FileRecord:
+        return await asyncio.to_thread(self._get(store).hash_object, bucket, key)
+
+    async def copy_between(
+        self,
+        source: tuple[str, str, str],
+        target: tuple[str, str, str],
+        sha256: str | None = None,
+        progress: Callable[[int], None] | None = None,
+    ) -> FileRecord:
+        src, dst = self._get(source[0]), self._get(target[0])
+        return await asyncio.to_thread(dst.upload_from, src, source[1], source[2], target[1], target[2], sha256, progress)
+
+    async def delete_object(self, store: str, bucket: str, key: str) -> None:
+        await asyncio.to_thread(self._get(store).delete, bucket, key)
 
 
 class S3Store:
@@ -213,3 +292,40 @@ class S3Store:
         return self._presign_client.generate_presigned_url(
             'get_object', Params={'Bucket': bucket, 'Key': key}, ExpiresIn=ttl_seconds
         )
+
+    def head(self, bucket: str, key: str) -> StoredObject | None:
+        try:
+            out = self._client.head_object(Bucket=bucket, Key=key)
+        except ClientError as err:
+            if err.response.get('ResponseMetadata', {}).get('HTTPStatusCode') == 404:
+                return None
+            raise
+        return StoredObject(key, out.get('ContentLength', 0), out.get('LastModified'))
+
+    def hash_object(self, bucket: str, key: str) -> FileRecord:
+        reader = _HashingReader(self._client.get_object(Bucket=bucket, Key=key)['Body'], None)
+        while reader.read(_READ):
+            pass
+        return FileRecord(reader.size, reader.digest.hexdigest())
+
+    def upload_from(
+        self,
+        source: S3Store,
+        src_bucket: str,
+        src_key: str,
+        bucket: str,
+        key: str,
+        sha256: str | None,
+        progress: Callable[[int], None] | None,
+    ) -> FileRecord:
+        reader = _HashingReader(source._client.get_object(Bucket=src_bucket, Key=src_key)['Body'], progress)
+        extra = {'Metadata': {'sha256': sha256}} if sha256 else {}
+        self._client.upload_fileobj(reader, bucket, key, ExtraArgs=extra, Config=_COPY)
+        record = FileRecord(reader.size, reader.digest.hexdigest())
+        if sha256 and record.sha256 != sha256:
+            self.delete(bucket, key)
+            raise ValueError(f'{src_bucket}/{src_key} has SHA-256 {record.sha256}, expected {sha256}')
+        return record
+
+    def delete(self, bucket: str, key: str) -> None:
+        self._client.delete_object(Bucket=bucket, Key=key)

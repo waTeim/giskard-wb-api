@@ -23,7 +23,7 @@ from .timeutil import iso
 
 log = logging.getLogger(__name__)
 
-Kind = Literal['trainer', 'dataset', 'config']
+Kind = Literal['trainer', 'dataset', 'config', 'staging']
 
 
 class BrowseQuery(BaseModel):
@@ -66,6 +66,8 @@ def build_options(config: Config) -> dict[str, Any]:
         'resultsLocations': [
             {**_location(loc), 'default': loc == config.results} for loc in config.results_locations
         ],
+        # Where imports are staged from (docs/imports.md); empty when imports are disabled.
+        'stagingLocations': [_location(loc) for loc in config.staging_locations],
         'limits': {
             'maxRuntimeMinutes': config.max_runtime_minutes,
             'maxInlineConfigBytes': config.max_inline_config_bytes,
@@ -81,6 +83,7 @@ def _locations(config: Config, kind: Kind) -> tuple[StorageLocation, ...]:
         'trainer': config.allowed_trainer_locations,
         'dataset': config.allowed_dataset_locations,
         'config': config.allowed_config_locations,
+        'staging': config.staging_locations,
     }[kind]
 
 

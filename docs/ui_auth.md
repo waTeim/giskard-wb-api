@@ -7,7 +7,7 @@ Everything else is the UI's job: signing users in, getting and refreshing tokens
 recovering from failures, and signing users out.
 
 The server side is in `src/giskard_wb_api/auth.py` and `src/giskard_wb_api/app.py`. Operator setup
-for Keycloak is in [QUICKSTART.md §1](QUICKSTART.md#1-keycloak-oidc).
+for Keycloak is in [quickstart.md §1](quickstart.md#1-keycloak-oidc).
 
 ## What the server checks
 

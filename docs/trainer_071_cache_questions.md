@@ -9,7 +9,7 @@ The run used the same dataset and configs as the 0.6.0 benchmark runs:
 - **Dataset:** `r2:giskard-datasets/t40-823fc8d5`.
 - **Configs:** `path-config-40c.yaml` and `short-train.yaml`.
 
-It ran in an incremental workspace (see [INCREMENTAL_WORKSPACES.md](INCREMENTAL_WORKSPACES.md)).
+It ran in an incremental workspace (see [incremental_workspaces.md](incremental_workspaces.md)).
 
 - **Staging worked.** The trainer fetched only what it needed, about 6.9 GB instead of the full
   44.6 GB copy: the base files, `v8_source`, `v8b_targets` and the Stage A cache. Every cache hit

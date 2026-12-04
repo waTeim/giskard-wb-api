@@ -6,8 +6,8 @@ Runs execute as **SkyPilot managed jobs on Lambda.ai**. Inputs and outputs live 
 [docs/giskard-wb-api.md](docs/giskard-wb-api.md).
 
 To deploy it on Kubernetes with Keycloak and MinIO and run a first job, follow
-[docs/QUICKSTART.md](docs/QUICKSTART.md). Projects that put trainers, datasets or configs in
-MinIO, or read run outputs, should see [docs/STORAGE.md](docs/STORAGE.md).
+[docs/quickstart.md](docs/quickstart.md). Projects that put trainers, datasets or configs in
+MinIO, or read run outputs, should see [docs/storage.md](docs/storage.md).
 
 ## Quick start
 
@@ -50,7 +50,7 @@ refuses to start if a key is unknown, missing or invalid, listing every problem.
 
 Object storage is one or more named S3-compatible stores: the `minio` section, plus any under
 `stores` (for example Cloudflare R2 for large datasets and results). Locations are written
-`[store:]bucket[/prefix]`. See [docs/STORAGE.md](docs/STORAGE.md).
+`[store:]bucket[/prefix]`. See [docs/storage.md](docs/storage.md).
 
 Credentials (`minio.access_key`, `minio.secret_key`, `minio.job_access_key`,
 `minio.job_secret_key`, the same four under `stores.<name>.`, and
@@ -165,9 +165,9 @@ authenticated caller can see and control every run. Each run records its creator
 | `GET` | `/api/runs/:id/logs?tail=1000` | Job logs from SkyPilot |
 | `POST` | `/api/runs/:id/collect` | `202`. Re-list outputs from MinIO in the background |
 | `GET` | `/api/runs/:id/results` | Last collected listing, with presigned GET URLs |
-| `GET` | `/api/runs/:id/checkpoints` | Resumable training checkpoints in a finished run's outputs ([RUN_EXTENSION.md](docs/RUN_EXTENSION.md)) |
+| `GET` | `/api/runs/:id/checkpoints` | Resumable training checkpoints in a finished run's outputs ([run_extension.md](docs/run_extension.md)) |
 | `POST` | `/api/runs/:id/extend` | New draft that forks or continues a finished run's training. `201` |
-| `GET` | `/api/runs/:id/clade` | The clade of a finished incremental run: anchor, members, caches used ([INCREMENTAL_WORKSPACES.md](docs/INCREMENTAL_WORKSPACES.md)) |
+| `GET` | `/api/runs/:id/clade` | The clade of a finished incremental run: anchor, members, caches used ([incremental_workspaces.md](docs/incremental_workspaces.md)) |
 | `GET` | `/api/options` | Configured GPUs, stores, source locations, results destinations, limits (for dropdowns) |
 | `GET` | `/api/browse?kind&location&path&limit&cursor` | One folder level of an approved source location |
 | `POST` | `/api/configs` | Save a config. `201` |
@@ -309,7 +309,7 @@ fails, so partial checkpoints are kept.
 **Incremental workspaces.** A `giskard_trainer` 0.7.1+ run on a sealed dataset doesn't download
 the dataset or upload its whole output. The trainer stages verified inputs and publishes only
 its new files, through a file-operation helper the job provides. Related runs form clades that
-share caches and checkpoints. See [INCREMENTAL_WORKSPACES.md](docs/INCREMENTAL_WORKSPACES.md).
+share caches and checkpoints. See [incremental_workspaces.md](docs/incremental_workspaces.md).
 
 **Graceful stop.** `stop` writes a marker object to `<run>/control/STOP`. The job checks
 for it every 15 s. When it finds the marker, the job sends the trainer `SIGTERM` and then

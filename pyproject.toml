@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "giskard-wb-api"
-version = "0.4.2"
+version = "0.6.0"
 description = "Giskard training-run API: SkyPilot managed jobs on Lambda.ai with MinIO storage"
 requires-python = ">=3.11"
 dependencies = [

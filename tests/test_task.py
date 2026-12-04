@@ -2,7 +2,7 @@ import subprocess
 
 import pytest
 
-from giskard_wb_api.skypilot.task import RUN_SCRIPT, S3_HELPER, SETUP_SCRIPT, build_task
+from giskard_wb_api.skypilot.task import FILEOPS_CLIENT, FILEOPS_SERVER, RUN_SCRIPT, S3_HELPER, SETUP_SCRIPT, build_task
 
 from .conftest import make_config
 
@@ -161,3 +161,80 @@ def test_setup_installs_the_wheel_with_the_pins(tmp_path, pins, expected):
     out = subprocess.run(['bash', '-c', script], env={'GISKARD_TRAINER_REQUIREMENTS': pins, 'PATH': '/usr/bin:/bin'},
                          capture_output=True, text=True, check=True).stdout.splitlines()
     assert [line for line in out if not line.startswith('[giskard]')] == expected
+
+
+FAKE_HELPER = r'''
+import sys
+op, *args = sys.argv[2:]
+if op == "echo":
+    print(" ".join(args))
+elif op == "cat":
+    sys.stdout.buffer.write(sys.stdin.buffer.read())
+elif op == "fail":
+    print("to stderr", file=sys.stderr)
+    sys.exit(3)
+elif op == "message":
+    sys.exit("helper refused")
+elif op == "raise":
+    raise RuntimeError("boom")
+'''
+
+
+def _file_ops(tmp_path, socket_path):
+    import sys
+
+    helper = tmp_path / 's3.py'
+    helper.write_text(FAKE_HELPER)
+    client = tmp_path / 'client.py'
+    client.write_text(FILEOPS_CLIENT)
+
+    def call(*args, stdin=b''):
+        return subprocess.run(
+            [sys.executable, '-I', '-S', str(client), str(socket_path), sys.executable, str(helper), *args],
+            input=stdin, capture_output=True, timeout=30,
+        )
+
+    return helper, call
+
+
+def _results(call):
+    big = bytes(range(256)) * 40_000  # 10 MB through the caller's own pipes
+    return [
+        call('echo', 'a b', 'c'), call('cat', stdin=big), call('fail'), call('message'), call('raise'),
+    ], big
+
+
+def _check(results, big):
+    echo, cat, fail, message, boom = results
+    assert (echo.returncode, echo.stdout) == (0, b'a b c\n')
+    assert cat.returncode == 0 and cat.stdout == big
+    assert (fail.returncode, fail.stdout, fail.stderr) == (3, b'', b'to stderr\n')
+    assert (message.returncode, message.stderr) == (1, b'helper refused\n')
+    assert boom.returncode == 1 and b'RuntimeError: boom' in boom.stderr
+
+
+def test_the_file_ops_server_runs_each_call_on_the_callers_streams(tmp_path):
+    import sys
+    import time
+
+    sock = tmp_path / 'file-ops.sock'
+    helper, call = _file_ops(tmp_path, sock)
+    server_file = tmp_path / 'server.py'
+    server_file.write_text(FILEOPS_SERVER)
+    server = subprocess.Popen([sys.executable, str(server_file), str(helper), str(sock)], stderr=subprocess.PIPE)
+    try:
+        deadline = time.time() + 30
+        while not sock.exists():
+            assert server.poll() is None and time.time() < deadline, server.stderr.read()
+            time.sleep(0.05)
+        results, big = _results(call)
+        _check(results, big)
+        assert server.poll() is None  # still serving after a failing call
+    finally:
+        server.kill()
+
+
+def test_the_file_ops_client_runs_the_helper_itself_without_a_server(tmp_path):
+    _helper, call = _file_ops(tmp_path, tmp_path / 'absent.sock')
+    results, big = _results(call)
+    _check(results, big)

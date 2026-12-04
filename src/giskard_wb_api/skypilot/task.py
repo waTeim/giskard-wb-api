@@ -64,6 +64,12 @@ def job_name(config: Config, run_id: str) -> str:
 #   key is absent (If-None-Match for single-part puts; a check before and after the
 #   upload for multipart ones). Replies `created`, `existing` (same size and digest)
 #   or `conflict`.
+#
+# The trainer calls the executable once per file, serially. Starting Python and boto3
+# each time cost ~0.25 s of the ~0.75 s a small file took, so the run script starts
+# FILEOPS_SERVER: it imports boto3 once and runs each call in a fork, with the caller's
+# stdin/stdout/stderr passed over a Unix socket by FILEOPS_CLIENT (stdlib only). The
+# client runs s3.py directly when the server isn't there.
 S3_HELPER = r'''
 import collections, hashlib, itertools, json, os, re, sys, time, boto3
 from concurrent.futures import ThreadPoolExecutor
@@ -216,6 +222,9 @@ elif op.startswith("fileops-"):
             try:
                 with open(source, "rb") as f:
                     s3.put_object(Bucket=bucket, Key=key, Body=f, Metadata={"sha256": sha}, IfNoneMatch="*")
+                # The conditional put succeeded, so this call created the object as stated.
+                print("created")
+                sys.exit(0)
             except ClientError as err:
                 if err.response.get("ResponseMetadata", {}).get("HTTPStatusCode") not in (409, 412):
                     raise
@@ -230,6 +239,90 @@ elif op.startswith("fileops-"):
         sys.exit(f"unknown op {op}")
 else:
     sys.exit(f"unknown op {op}")
+'''
+
+FILEOPS_SERVER = r'''
+import json, os, signal, socket, struct, sys, traceback
+helper, path = sys.argv[1:3]
+# Everything s3.py imports, plus a throwaway client to load and cache the S3 service model.
+import collections, hashlib, itertools, re, time, boto3
+from concurrent.futures import ThreadPoolExecutor
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from boto3.s3.transfer import TransferConfig, create_transfer_manager
+boto3.client("s3", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+code = compile(open(helper).read(), helper, "exec")
+
+def serve(conn):
+    """One call, in a forked child: run s3.py in a grandchild on the caller's fds, reply its exit code."""
+    msg, fds, _flags, _addr = socket.recv_fds(conn, 1 << 16, 3)
+    argv = json.loads(msg)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    pid = os.fork()
+    if pid == 0:
+        conn.close()
+        for target, fd in enumerate(fds):
+            os.dup2(fd, target)
+            os.close(fd)
+        sys.argv = [helper, "fileops", *argv]
+        rc = 0
+        try:
+            exec(code, {"__name__": "__main__"})
+        except SystemExit as stop:
+            if stop.code is None or isinstance(stop.code, int):
+                rc = stop.code or 0
+            else:
+                print(stop.code, file=sys.stderr)
+                rc = 1
+        except BaseException:
+            traceback.print_exc()
+            rc = 1
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                rc = rc or 1
+        os._exit(rc)
+    for fd in fds:
+        os.close(fd)
+    _pid, status = os.waitpid(pid, 0)
+    conn.sendall(struct.pack("!i", os.waitstatus_to_exitcode(status)))
+
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # reap the per-call children
+if os.path.exists(path):
+    os.unlink(path)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(path)
+server.listen(64)
+print(f"[giskard] file-ops server ready on {path}", file=sys.stderr, flush=True)
+while True:
+    conn, _addr = server.accept()
+    if os.fork() == 0:
+        server.close()
+        try:
+            serve(conn)
+        finally:
+            os._exit(0)
+    conn.close()
+'''
+
+FILEOPS_CLIENT = r'''
+import os, socket, struct, sys
+path, python, helper, *args = sys.argv[1:]
+try:
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn.connect(path)
+except OSError:
+    os.execv(python, [python, helper, "fileops", *args])
+import json
+socket.send_fds(conn, [json.dumps(args).encode()], [0, 1, 2])
+reply = b""
+while len(reply) < 4:
+    chunk = conn.recv(4 - len(reply))
+    if not chunk:
+        sys.exit("file-ops server closed the connection without a result")
+    reply += chunk
+sys.exit(struct.unpack("!i", reply)[0])
 '''
 
 SETUP_SCRIPT = (
@@ -249,8 +342,20 @@ cat > "$G/s3.py" <<'GISKARD_S3_HELPER'
     + S3_HELPER.strip()
     + r'''
 GISKARD_S3_HELPER
-# The file-operation executable giskard_trainer 0.7.1+ calls for incremental workspaces.
-printf '#!/bin/sh\nexec "%s" "%s" fileops "$@"\n' "$G/tools/bin/python" "$G/s3.py" > "$G/file-ops"
+cat > "$G/fileops-server.py" <<'GISKARD_FILEOPS_SERVER'
+'''
+    + FILEOPS_SERVER.strip()
+    + r'''
+GISKARD_FILEOPS_SERVER
+cat > "$G/fileops-client.py" <<'GISKARD_FILEOPS_CLIENT'
+'''
+    + FILEOPS_CLIENT.strip()
+    + r'''
+GISKARD_FILEOPS_CLIENT
+# The file-operation executable giskard_trainer 0.7.1+ calls for incremental workspaces: a thin
+# client of the file-ops server the run script starts (s3.py directly when it isn't running).
+printf '#!/bin/sh\nexec "%s" -I -S "%s" "%s" "%s" "%s" "$@"\n' "$G/tools/bin/python" "$G/fileops-client.py" \
+  "$G/file-ops.sock" "$G/tools/bin/python" "$G/s3.py" > "$G/file-ops"
 chmod +x "$G/file-ops"
 WHEEL="$G/wheel/$(basename -- "$GISKARD_TRAINER_KEY")"
 rm -f "$G"/wheel/*.whl
@@ -346,6 +451,10 @@ INCREMENTAL=0
 [ "${GISKARD_WORKSPACE_MODE:-full}" = incremental ] && INCREMENTAL=1
 if [ "$INCREMENTAL" = 1 ]; then
   export GISKARD_FILE_OPS="$HOME/giskard/file-ops"
+  # Serves the trainer's file operations from one warm process (see FILEOPS_SERVER).
+  "$HOME/giskard/tools/bin/python" "$HOME/giskard/fileops-server.py" "$S3" "$HOME/giskard/file-ops.sock" &
+  FILEOPS_SERVER=$!
+  trap 'kill "$FILEOPS_SERVER" 2>/dev/null' EXIT
   unset GISKARD_DATASET_DIR
   rmdir "$W/data"
   echo "[giskard] incremental workspace: base $GISKARD_BASE_STORE_ID, cache $GISKARD_CACHE_STORE_ID," \

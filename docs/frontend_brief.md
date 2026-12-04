@@ -51,7 +51,7 @@ Redirects to Keycloak. There is no username/password form in the app.
   - When `cancellation.accepted` is false, show `cancellation.error` and offer **Retry abort**.
 - **Extend** (terminal runs, in the header): a dialog that calls `GET /checkpoints`, then
   `POST /extend`, and opens the new draft in the form for review. See
-  [RUN_EXTENSION.md](RUN_EXTENSION.md) for the full behaviour.
+  [run_extension.md](run_extension.md) for the full behaviour.
   - **Continue** is offered when a lineage has `latest`.
   - **Fork** shows a lineage picker (only when there are several) and an epoch picker. Only
     `forkable` epochs are enabled, and `freezeEpoch` is marked. It also asks for "more epochs".
@@ -59,6 +59,8 @@ Redirects to Keycloak. There is no username/password form in the app.
     inherited limit is usually too short.
   - On a run with `extension`, show "Fork of <parent> at epoch E (+N)" or "Continuation of
     <parent>", linking to `extension.parentRunId`.
+- **Clade tab:** shown when the run has `publication.clade` (see "Clades" below). It holds the
+  family tree of the runs that share the run's training history.
 - **Definition tab:** a read-only view of trainer, dataset, config and compute. Each config layer is shown
   in order, as formatted JSON or YAML, or as the object path. Drafts get an **Edit** button.
 - **Logs tab:** a monospace log viewer, auto-refreshing every 5 s while the run is active.
@@ -149,7 +151,7 @@ only signal: badges carry the state's name, and in-progress badges also get an i
   }
   ```
 - **Everything else** (sending tokens, refresh, error handling, CORS limits, presigned links,
-  sign-out, Keycloak and server settings) is in [UI_AUTH.md](UI_AUTH.md), which is the
+  sign-out, Keycloak and server settings) is in [ui_auth.md](ui_auth.md), which is the
   authoritative reference.
 
 ## API
@@ -171,7 +173,7 @@ Base URL from config. JSON in and out. All `/api` endpoints require the bearer t
 | `POST` | `/api/runs/{id}/collect` | 202 `{id, collecting, collectedAt?}` | Re-list outputs in the background |
 | `GET` | `/api/runs/{id}/results` | 200 results | Last listing, with download URLs |
 | `GET` | `/api/runs/{id}/checkpoints` | 200 checkpoints | Terminal runs only (`409` otherwise). Training histories and their resumable checkpoints, for the Extend dialog |
-| `GET` | `/api/runs/{id}/clade` | 200 clade | The clade a finished incremental run belongs to: `{id, name, datasetFingerprint, environment, members: [{runId, name, parent, depth, mode, state, exitCode, lineages, fromEpoch?…}], cachesUsed}`. `404` if it has none. For a family-tree view |
+| `GET` | `/api/runs/{id}/clade` | 200 clade | The clade the run belongs to, with all its published members. `404 not_found` if it belongs to none. See "Clades" |
 | `POST` | `/api/runs/{id}/extend` | 201 run | New draft that forks or continues the run. Body `{mode: 'fork', fromEpoch, moreEpochs, lineage?, maxMovingEpochs?, artifactLabel?, runName?, name?, trainer?, compute?, destination?}` or `{mode: 'continue', name?, trainer?, compute?, destination?}`. `422 not_extendable` with the reason in `details` |
 | `GET` | `/api/options` | 200 options | Dropdown data: GPUs and counts, stores, approved trainer/dataset/config locations, results destinations, limits. Fetch once per session |
 | `GET` | `/api/browse?kind=&location=&path=&limit=&cursor=` | 200 listing | One folder level of a location, for file pickers |
@@ -264,18 +266,212 @@ interface Run {
     parentArtifactLabel?: string; checkpoint?: string; fromEpoch?: number; moreEpochs?: number;
     artifactLabel?: string; runName?: string; minMovingEpochs?: number; maxMovingEpochs?: number; epochs?: number;
   };
+  // Set on runs created by an import (never submitted to SkyPilot; state is 'succeeded').
+  origin?: { kind: 'import'; importId: string };
   // Set when the run is submitted: how its inputs are staged and outputs saved.
   workspace?: { mode: 'full' | 'incremental'; reason?: string; base?: string; cache?: string; results?: string; parentRun?: string; publishCachesEarly?: boolean };
   // Set when an incremental run has finished: summary of its published provenance.
+  // Set when an incremental run has finished (or was imported). 'missing': the run ended
+  // without publishing (e.g. killed); 'invalid': its provenance.json couldn't be read (`error`).
   publication?: {
-    state: 'published' | 'missing' | 'invalid'; checkedAt: string;
-    clade?: string; parent?: string | null; depth?: number; exitCode?: number;
-    uploaded?: Record<string, { objects: number; bytes: number }>;
+    state: 'published' | 'missing' | 'invalid'; checkedAt: string; error?: string;
+    // The rest only when 'published':
+    clade?: string;                  // the clade's id = its anchor's run id
+    parent?: string | null;          // the run it continued or forked from; null for the anchor
+    depth?: number;                  // 0 for the anchor, parent's depth + 1 otherwise
+    exitCode?: number;               // the trainer's exit code (0 = finished normally)
+    datasetFingerprint?: string; base?: string; cache?: string;   // store ids of the base dataset and cache store
+    uploaded?: Record<'inherited' | 'runArtifact' | 'newCache' | 'reusedCache' | 'unknown', { objects: number; bytes: number }>;
     caches?: { hit: string[]; built: string[] }; cacheConflicts?: string[];
-    lineages?: { label: string; freezeEpoch?: number; val_align?: number; taxonomyLineageStatus?: string }[];
+    lineages?: PublishedLineage[];
+    environment?: Environment;        // where this run trained
+    anchorEnvironment?: Environment;  // where the clade's anchor trained
+    // 'archives' (giskard_trainer 0.9.0+): checkpoints, reports and logs are published as indexed
+    // tar archives rather than one object per file. Extending such a run needs trainer 0.9.0+.
+    layout?: 'files' | 'archives';
   };
 }
 ```
+
+### Clades
+A **clade** is a family of runs that share one training history on one base dataset:
+- **The anchor:** the first run, which trains from scratch.
+- **Members:** every run that continues or forks from a member, directly or not.
+
+The clade's `id` is the anchor's run id. Clades come from incremental runs (trainer 0.7.1+) and
+from imported runs. A run with a full workspace is never in a clade. Background:
+[incremental_workspaces.md](incremental_workspaces.md).
+
+**How a run joins a clade:**
+- **As the anchor:** an incremental run started fresh (not from `/extend`), or a run imported
+  with a base `dataset`.
+- **As a child:** a run created by `/extend` from a member and then run to completion, or a run
+  imported with a `parentRunId`.
+- **When:** only once it has **finished and published** (`publication.state === 'published'`).
+  Drafts and running children are not members yet. Nor are runs that ended without publishing
+  (`publication.state` `missing` or `invalid`).
+
+`GET /api/runs/{id}/clade` answers for any run that is itself a member, with the whole clade.
+Otherwise it returns `404 not_found` (a draft, a running run, a full-workspace run, or an
+unpublished one).
+
+```ts
+interface Environment {             // as the trainer records it; any field may be null
+  python?: string; torch?: string; numpy?: string; h5py?: string; trainer?: string;
+  backend?: string;                 // 'cuda', 'cuda:0', 'mps', 'cpu'
+  cuda?: string | null; cpu?: string; gpu?: string | null; driver?: string | null;
+}
+interface PublishedLineage {        // one training history written by the run, from its brancher summary
+  label: string | null;             // artifact label, e.g. 'j41a'
+  summary: string;                  // path of the summary file in the workspace
+  freezeEpoch: number | null;       // epoch the prototypes froze at
+  val_align: number | null;         // final validation alignment loss (lower is better)
+  taxonomyLineageStatus: string | null;   // e.g. 'pass'
+}
+interface CladeMember {
+  runId: string; name: string;
+  parent: string | null;            // runId of the member it came from; null for the anchor
+  depth: number;                    // 0 = anchor
+  mode: 'anchor' | 'fork' | 'continue' | 'derived';   // 'derived': a child with no extension record
+  state: RunState;                  // the run's current state (always terminal for members)
+  exitCode: number | null;
+  lineages: PublishedLineage[];
+  // From the run's `extension`, for children made by /extend or imported as a child:
+  fromEpoch?: number;               // fork: the parent's epoch it started from
+  moreEpochs?: number;              // fork: epochs added
+  artifactLabel?: string;           // fork: the new lineage's label (e.g. 'j41a_plus5')
+  runName?: string;                 // fork: the new run folder name
+}
+interface Clade {
+  version: 1;
+  id: string;                       // = the anchor's runId
+  name: string | null;              // the anchor's run name
+  datasetFingerprint: string;       // identifies the prepared dataset (vroot.h5)
+  base: string;                     // store id of the base dataset, e.g. 'r2:giskard-datasets/t41-e71f442c'
+  cache: string;                    // store id of the cache store the clade uses
+  environment: Environment | null;  // the anchor's
+  members: CladeMember[];           // anchor first, then by depth, then by creation time
+  cachesUsed: string[];             // context-cache file names any member hit or built
+}
+```
+
+What the response is built from:
+- **Members:** each comes from that run's stored `publication`, plus its `extension` for
+  `mode`/`fromEpoch`/….
+- **Order:** by depth, then creation time.
+- **Freshness:** the response always reflects the database at the time of the request.
+- **`state`:** the current run state, and always terminal.
+- **The same record in storage:** it's also written to `clades/<id>/clade.json` in the results
+  location, where the trainer reads `cachesUsed`.
+
+UI (the Clade tab of a run, and optionally a clade link in the runs list):
+- **Tree:**
+  - Draw `members` as a tree, linking each `parent` to the member whose `runId` it names. The
+    anchor is the root. Mark the current run.
+  - Each node shows:
+    - the run name, linking to the run;
+    - its state;
+    - its mode;
+    - for a fork, "from epoch E (+N)";
+    - per lineage: label, freeze epoch and `val_align`;
+    - a badge when the run was imported (`origin` on the run, which needs `GET /api/runs/{id}`,
+      or show it in the run page only).
+  - Show `taxonomyLineageStatus` other than `pass` as a warning.
+- **Header:**
+  - the anchor's name;
+  - the base (`base`, e.g. its last path segment `t41-e71f442c`);
+  - the dataset fingerprint, shortened, with a copy button;
+  - the anchor environment: torch, numpy, backend and GPU;
+  - the number of members and the number of `cachesUsed`.
+- **Environment drift:** warn on a member whose run's `publication.environment` differs from the
+  clade's `environment` in `torch`, `numpy`, `backend` or `cuda`, e.g. "trained on mps, anchor on
+  cuda". The trainer only warns about this too. It's needed for runs imported from a Mac.
+- **Actions per node:** **Extend** (the existing dialog, on that run) and **Open**.
+- **Children in progress:** they aren't members until they finish. To show them, list runs and
+  take those whose `extension.parentRunId` is a member's `runId` and that have no published
+  `publication`. Show them dashed, with their state. This is optional.
+- **Comparing lineages:** a small table of every member's lineages sorted by `val_align` is
+  useful.
+- **Refreshing:** re-fetch when the tab opens and after a child run finishes. No polling is
+  needed.
+
+### Imports
+Locally built datasets and runs are uploaded to a staging location
+(`options.stagingLocations`, labeled like the other location lists; empty when imports are
+disabled) and imported from there.
+See [imports.md](imports.md).
+
+| Method | Path | |
+|---|---|---|
+| `POST` | `/api/imports` | Create; 201 with the import in state `checking` |
+| `GET` | `/api/imports?limit&offset` | `{imports, total, limit, offset}`, newest first |
+| `GET` | `/api/imports/{id}` | One import; poll it while `checking` or `transferring` |
+| `POST` | `/api/imports/{id}/check` | 202; check again (not while checking, transferring or completed) |
+| `POST` | `/api/imports/{id}/commit` | 202; transfer (state `ready`, or `failed` to resume) |
+| `DELETE` | `/api/imports/{id}` | 204; forgets the import. Staged objects are kept |
+
+```ts
+type ImportState = 'checking' | 'ready' | 'rejected' | 'transferring' | 'completed' | 'failed';
+interface CreateImport {
+  kind: 'dataset' | 'run';
+  name: string;                       // dataset: names the new base prefix (<name>-<id8>/)
+  // A staged folder: `location` is a stagingLocations id, `prefix` the folder's full prefix as
+  // /api/browse?kind=staging returns it. `location` may be omitted when only one location matches.
+  staging: { prefix: string; location?: string; store?: string; bucket?: string };
+  destination?: string;               // dataset: a datasetLocations id (required if several); run: a resultsLocations id
+  // run only. A new clade: dataset + trainer + config + compute. A child: parentRunId
+  // (trainer, config and compute default to the parent's) and how it extended the parent.
+  dataset?: { bucket: string; prefix: string; store?: string };
+  parentRunId?: string;
+  extension?: { mode: 'fork' | 'continue'; fromEpoch?: number; artifactLabel?: string };
+  trainer?: Run['trainer']; config?: Run['config']; compute?: Run['compute'];
+  assets?: Run['assets'];             // e.g. the regime map the configs name; a child defaults to its parent's
+}
+interface Import {
+  id: string; kind: 'dataset' | 'run'; name: string; owner: Run['owner']; createdAt: string; updatedAt: string;
+  state: ImportState;
+  staging: { store: string; bucket: string; prefix: string };
+  destination?: { store: string; bucket: string; prefix: string };   // dataset imports
+  // The run the import will create (id fixed at creation), with the inputs a continuation inherits.
+  run?: { id: string; name: string; parentRunId?: string; extension?: Run['extension'];
+          trainer: Run['trainer']; dataset: Run['dataset']; config: Run['config']; compute: Run['compute'];
+          assets?: Run['assets']; results: Run['results'] };
+  check?: {
+    checkedAt?: string;
+    problems: string[];               // block the commit
+    warnings: string[];               // e.g. local absolute paths in a resolved config
+    files: { path: string; size: number; action: 'transfer' | 'skip' | 'ignore' | 'metadata'; reason?: string }[];
+    transfer: { files: number; bytes: number };
+    destination?: string; fingerprint?: string;      // dataset imports
+    lineages?: object[];   // run imports: the `lineages` of GET /checkpoints (see run_extension.md)
+  };
+  transfer?: { startedAt: string; files: number; bytes: number; doneFiles: number; doneBytes: number;
+               currentFileBytes?: number; finishedAt?: string; error?: string };
+  result?: { runId: string } | { dataset: { store: string; bucket: string; prefix: string } };
+}
+```
+
+UI: an **Imports** page.
+- **List:** name, kind, state, size and a progress bar while transferring
+  (`doneBytes + currentFileBytes` of `bytes`).
+- **Create form:**
+  - kind;
+  - name;
+  - a staging-folder picker (`/api/browse?kind=staging`);
+  - for datasets, a destination;
+  - for runs, either a base dataset plus trainer, configs, assets and compute (as on the run
+    form), or a parent run with fork/continue and `fromEpoch`. A child's trainer, configs,
+    assets and compute default to the parent's.
+    - Offer an **Assets** picker like the run form's, for files the configs refer to by base
+      name, such as a regime map.
+- **Detail:**
+  - the problems and warnings;
+  - the file table, grouped by action;
+  - the lineages found;
+  - **Check again**, **Commit** (when `ready`, or `failed` to resume) and **Delete** buttons;
+  - a link to the result: the run, or the new dataset prefix.
+
+  An imported run shows a badge on its run page, linking back to its import.
 
 ### Status
 The response of `/status`, `/start`, `/stop` and `/abort`:

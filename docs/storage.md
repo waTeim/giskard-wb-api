@@ -225,7 +225,7 @@ the results store:
   outputs/...                 job: everything the trainer wrote to --output, same relative paths
 ```
 
-Incremental runs ([INCREMENTAL_WORKSPACES.md](INCREMENTAL_WORKSPACES.md)) use a different
+Incremental runs ([incremental_workspaces.md](incremental_workspaces.md)) use a different
 layout, which needs a results location whose prefix ends in `runs/`. Every object is created
 once and never overwritten, except `clade.json`:
 
@@ -293,7 +293,7 @@ For Cloudflare R2 all three are `https://<account-id>.r2.cloudflarestorage.com`,
 | **Server key** of each store (`access_key`) | `s3:ListBucket` + `s3:GetObject` on that store's trainer, dataset and config buckets; `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` on `results_location` if it is in this store. |
 | **Job key** of each store (`job_access_key`, default: the server key) | `s3:ListBucket` + `s3:GetObject` on that store's input buckets (ListBucket is required for prefix datasets); `s3:GetObject` + `s3:PutObject` on `results_location` if it is in this store. This key is sent to the GPU nodes, so keep it read-only on inputs where the store allows it. |
 
-[`QUICKSTART.md` §2](QUICKSTART.md#2-minio) has a working `mc` policy example for MinIO. R2 API
+[`quickstart.md` §2](quickstart.md#2-minio) has a working `mc` policy example for MinIO. R2 API
 tokens grant one permission level (read, or read and write) on the buckets they list, so read-only
 inputs with writable results need two tokens. With a single read-write token, an R2 bucket lock
 rule on the dataset bucket stops jobs from overwriting or deleting datasets.

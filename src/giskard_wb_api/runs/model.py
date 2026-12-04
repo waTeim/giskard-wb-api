@@ -181,6 +181,8 @@ class Run(TypedDict):
     workspace: NotRequired[Workspace]
     # Set when an incremental run has finished.
     publication: NotRequired[Publication]
+    # Set on runs created by an import (see imports/): {kind: 'import', importId}.
+    origin: NotRequired[dict[str, str]]
 
 
 def is_active(run: Run) -> bool:

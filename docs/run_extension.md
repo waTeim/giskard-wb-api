@@ -19,7 +19,7 @@ This section describes runs with a **full workspace**. An **incremental** parent
 0.7.1+) publishes only its own files and a `provenance.json`. Its child keeps the parent's dataset
 and names the parent run, and the trainer restores the parent's workspace from that provenance.
 Checkpoints are listed from the provenance too. See
-[INCREMENTAL_WORKSPACES.md](INCREMENTAL_WORKSPACES.md).
+[incremental_workspaces.md](incremental_workspaces.md).
 
 Every full-workspace run uploads its `outputs/dataset/`. That is the working copy of its input dataset, into which
 the trainer wrote its checkpoints, reports and resolved configs. So it is itself a complete prepared

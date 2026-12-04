@@ -1,15 +1,15 @@
 # Lambda run: environment and results requirements
 
 Status: **implemented**, by giskard-trainer 0.7.1 ([lambda_workspace.md](lambda_workspace.md)) and the
-workbench ([INCREMENTAL_WORKSPACES.md](INCREMENTAL_WORKSPACES.md)). This document was the proposal. This document describes what a training job on a Lambda
+workbench ([incremental_workspaces.md](incremental_workspaces.md)). This document was the proposal. This document describes what a training job on a Lambda
 GPU node must do:
 1. **Before training:** build the trainer's environment.
 2. **After training:** save what the *next* run needs, and nothing else.
 
 It introduces the **clade**, which organizes how related experiments reuse each other's artifacts.
 
-Related: [STORAGE.md](STORAGE.md) (object storage contract),
-[RUN_EXTENSION.md](RUN_EXTENSION.md) (fork and continue),
+Related: [storage.md](storage.md) (object storage contract),
+[run_extension.md](run_extension.md) (fork and continue),
 [a100-vs-a10-performance.md](a100-vs-a10-performance.md) (data-movement baseline).
 
 ## 1. Why
@@ -72,7 +72,7 @@ descendants. Here:
    (`val_align`, freeze epoch, lineage status). The UI can show it as a tree.
 4. **Environment pinning.** Cache keys are sensitive to numerical differences between nodes. On
    2026-11-24, an A6000 node with torch 2.15+cu132 missed a stage B cache that an A10 node with
-   torch 2.13+cu129 had hit (see [STORAGE.md §3.1](STORAGE.md)). A clade records the environment
+   torch 2.13+cu129 had hit (see [storage.md §3.1](storage.md)). A clade records the environment
    its anchor ran in, so members can reproduce it and reuse its caches (R-E7).
 
 ### Clade record

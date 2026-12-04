@@ -135,6 +135,8 @@ class Config:
     # Where runs may write outputs; the first is the default. `results` is that default.
     results_locations: tuple[StorageLocation, ...]
     presign_ttl_seconds: int
+    # Where imports may be staged from (docs/imports.md); none disables imports.
+    staging_locations: tuple[StorageLocation, ...]
     gpus: tuple[GpuOption, ...]
     max_runtime_minutes: int
     stop_grace_seconds: int
@@ -289,6 +291,9 @@ class _Storage(_Section):
     allowed_config_locations: list[LocationEntry] = []
     # One location, or a list of them that runs choose from (the first is the default).
     results_location: LocationEntry | Annotated[list[LocationEntry], Field(min_length=1)]
+    # Where locally built datasets and runs are uploaded before an import moves them into
+    # place (see docs/imports.md). Imports are disabled without any.
+    staging_locations: list[LocationEntry] = []
     presign_ttl_seconds: NonNegativeInt = 900
     default_store: StoreName | None = None
 
@@ -421,6 +426,7 @@ def parse_config(doc: Mapping[str, Any], base_dir: str | Path = '.') -> Config:
     configs = all_located('allowed_config_locations', f.storage.allowed_config_locations)
     raw_results = f.storage.results_location
     results = all_located('results_location', raw_results if isinstance(raw_results, list) else [raw_results])
+    staging = all_located('staging_locations', f.storage.staging_locations)
     if problems:
         raise ValueError('Invalid configuration:\n' + '\n'.join(problems))
 
@@ -460,6 +466,7 @@ def parse_config(doc: Mapping[str, Any], base_dir: str | Path = '.') -> Config:
         allowed_config_locations=configs,
         results_locations=results,
         presign_ttl_seconds=f.storage.presign_ttl_seconds,
+        staging_locations=staging,
         gpus=tuple(
             GpuOption(gpu, tuple(e), '') if isinstance(e, list) else GpuOption(gpu, tuple(e.counts), e.label or '')
             for gpu, e in f.runs.gpus.items()

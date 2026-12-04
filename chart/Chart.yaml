@@ -4,10 +4,10 @@ description: Giskard training-run API — SkyPilot managed jobs on Lambda.ai wit
 type: application
 
 # Chart version (SemVer); bump on every chart change.
-version: 0.8.2
+version: 0.10.0
 
 # Version of the giskard-wb-api server image; used as the default image tag.
-appVersion: "0.4.2"
+appVersion: "0.6.0"
 
 kubeVersion: ">=1.25.0-0"
 keywords:

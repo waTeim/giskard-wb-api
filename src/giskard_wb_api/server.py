@@ -15,6 +15,8 @@ from .auth import Authenticator, remote_key_source
 from .config import DEFAULT_CONFIG_PATH, Config, load_config
 from .configs.service import ConfigService
 from .configs.store import ConfigStore
+from .imports.service import ImportService
+from .imports.store import ImportStore
 from .runs.service import RunService
 from .runs.store import RunStore
 from .skypilot.client import SdkSkyPilotClient
@@ -45,12 +47,15 @@ def create_app(config: Config):
     if config.sky.service_account_token:
         os.environ['SKYPILOT_SERVICE_ACCOUNT_TOKEN'] = config.sky.service_account_token
     sky = SdkSkyPilotClient(config.sky, config.credentials())
-    service = RunService(config, store, S3Storage(config.stores), sky, config_store)
+    storage = S3Storage(config.stores)
+    service = RunService(config, store, storage, sky, config_store)
+    imports = ImportService(config, ImportStore(store.connection), storage, service)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         # Resume tracking of runs that were active before a restart, then poll.
         service.reset_interrupted_work()
+        imports.reset_interrupted_work()
         poller = asyncio.create_task(_poll(service, config.poll_interval_seconds))
         try:
             yield
@@ -59,7 +64,7 @@ def create_app(config: Config):
             sky.close()
             store.close()
 
-    return build_app(config, authenticator, service, ConfigService(config_store), lifespan)
+    return build_app(config, authenticator, service, ConfigService(config_store), imports, lifespan)
 
 
 # server.log_level also accepts the pino names used by earlier versions of this server.

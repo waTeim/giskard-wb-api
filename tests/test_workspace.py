@@ -90,12 +90,13 @@ async def test_runs_new_trainers_on_sealed_datasets_incrementally(ctx):
     assert run['workspace'] == {
         'mode': 'incremental',
         'base': 'minio:giskard-datasets/reviews',
-        'cache': 'minio:giskard-results/cache',
+        'cache': 'minio:giskard-results/cache/minio/giskard-datasets/reviews',
         'results': 'minio:giskard-results',
     }
     assert envs['GISKARD_WORKSPACE_MODE'] == 'incremental'
     assert (envs['GISKARD_BASE_STORE_ID'], envs['GISKARD_CACHE_STORE_ID'], envs['GISKARD_RESULTS_STORE_ID']) == (
-        'minio:giskard-datasets/reviews', 'minio:giskard-results/cache', 'minio:giskard-results'
+        'minio:giskard-datasets/reviews', 'minio:giskard-results/cache/minio/giskard-datasets/reviews',
+        'minio:giskard-results',
     )
     assert 'GISKARD_PARENT_RUN_ID' not in envs
     assert 'GISKARD_PUBLISH_CACHES_EARLY' not in envs  # 0.7.1 has no --publish-caches-early
@@ -216,6 +217,27 @@ async def test_extends_an_incremental_run_from_its_provenance(ctx):
     assert record['members'][1]['fromEpoch'] == 2
     assert record['cachesUsed'] == ['stage_a.1.h5', 'stage_b.2.json']
     assert (await call(ctx, 'GET', f'/api/runs/{fork["id"]}/clade')).json() == record
+
+
+async def test_children_keep_their_parents_cache_store(ctx):
+    """Runs from before per-base cache stores used `<root>cache`; their provenance names it,
+    so their children must keep it rather than move to the base's own store."""
+    anchor, _ = await start(ctx, await create(ctx))
+    a = anchor['id']
+
+    def legacy(r):
+        r['workspace']['cache'] = 'minio:giskard-results/cache'
+        return r
+
+    ctx.store.update(a, legacy)
+    config = 'runs/p40/branch/resolved_jepa_config.json'
+    add_run_file(ctx, a, config, json.dumps(resolved('j40', 'p40', epochs=4, min_moving=2, max_moving=3)))
+    publish(ctx, anchor, {'vroot.h5': None, config: a} | {p: a for p in checkpoints('j40', (1, 2))})
+    await finish(ctx, anchor)
+    res = await call(ctx, 'POST', f'/api/runs/{a}/extend', {'mode': 'fork', 'fromEpoch': 2, 'moreEpochs': 5})
+    assert res.status_code == 201, res.text
+    fork, envs = await start(ctx, res.json())
+    assert fork['workspace']['cache'] == envs['GISKARD_CACHE_STORE_ID'] == 'minio:giskard-results/cache'
 
 
 async def test_children_of_incremental_runs_must_be_incremental(ctx):

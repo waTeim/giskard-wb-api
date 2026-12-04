@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -18,10 +19,12 @@ from giskard_wb_api.auth import Authenticator, JwksKeySource
 from giskard_wb_api.config import Config, parse_config
 from giskard_wb_api.configs.service import ConfigService
 from giskard_wb_api.configs.store import ConfigStore
+from giskard_wb_api.imports.service import ImportService
+from giskard_wb_api.imports.store import ImportStore
 from giskard_wb_api.runs.service import RunService
 from giskard_wb_api.runs.store import RunStore
 from giskard_wb_api.skypilot.client import SkyJob
-from giskard_wb_api.storage import DirListing, ListResult, StoredObject
+from giskard_wb_api.storage import DirListing, FileRecord, ListResult, StoredObject
 
 ISSUER = 'https://idp.test/realms/giskard'
 AUDIENCE = 'giskard-api'
@@ -43,6 +46,7 @@ TEST_CONFIG: dict[str, Any] = {
         'allowed_dataset_locations': ['giskard-datasets'],
         'allowed_config_locations': ['giskard-artifacts/configs'],
         'results_location': 'giskard-results/runs',
+        'staging_locations': [{'location': 'giskard-staging', 'label': 'Staging (MinIO)'}],
     },
     'runs': {'gpus': {'H100': [1, 8], 'A10': [1]}, 'max_runtime_minutes': 600},
 }
@@ -67,6 +71,9 @@ class FakeStorage:
         self.objects: dict[str, str] = {}
         self.fail_puts = False
         self.fail_lists = False
+        self.fail_copies = False
+        self.copies: list[str] = []
+        self.hashed: list[str] = []
 
     def add(self, bucket: str, key: str, body: str = 'x', store: str = 'minio') -> None:
         self.objects[f'{store}:{bucket}/{key}'] = body
@@ -122,6 +129,29 @@ class FakeStorage:
 
     def presign_get(self, store: str, bucket: str, key: str, ttl_seconds: int) -> str:
         return f'https://{store}.example.com/{bucket}/{key}?X-Amz-Expires={ttl_seconds}&X-Amz-Signature=sig'
+
+    async def head(self, store: str, bucket: str, key: str) -> StoredObject | None:
+        body = self.objects.get(f'{store}:{bucket}/{key}')
+        return None if body is None else StoredObject(key, len(body.encode()))
+
+    async def hash_object(self, store: str, bucket: str, key: str) -> FileRecord:
+        body = self.objects[f'{store}:{bucket}/{key}'].encode()
+        self.hashed.append(f'{store}:{bucket}/{key}')
+        return FileRecord(len(body), hashlib.sha256(body).hexdigest())
+
+    async def copy_between(self, source, target, sha256=None, progress=None) -> FileRecord:
+        if self.fail_copies:
+            raise RuntimeError('storage down')
+        body = self.objects[f'{source[0]}:{source[1]}/{source[2]}']
+        record = FileRecord(len(body.encode()), hashlib.sha256(body.encode()).hexdigest())
+        if sha256 and record.sha256 != sha256:
+            raise ValueError(f'{source[2]} has SHA-256 {record.sha256}, expected {sha256}')
+        self.objects[f'{target[0]}:{target[1]}/{target[2]}'] = body
+        self.copies.append(f'{target[0]}:{target[1]}/{target[2]}')
+        return record
+
+    async def delete_object(self, store: str, bucket: str, key: str) -> None:
+        self.objects.pop(f'{store}:{bucket}/{key}', None)
 
 
 class FakeSky:
@@ -218,8 +248,10 @@ class Context:
     storage: FakeStorage
     sky: FakeSky
     config: Config
+    imports: ImportService
 
     async def close(self) -> None:
+        await self.imports.idle()
         await self.service.idle()
         await self.client.aclose()
 
@@ -234,9 +266,12 @@ def make_context(overrides: dict[str, Any] | None = None) -> Context:
     storage.add('giskard-artifacts', 'configs/base.yaml', 'epochs: 1\n')
     configs = ConfigStore(store.connection)
     service = RunService(config, store, storage, sky, configs)
-    app = build_app(config, Authenticator(config.oidc, JwksKeySource(lambda: JWKS)), service, ConfigService(configs))
+    imports = ImportService(config, ImportStore(store.connection), storage, service)
+    app = build_app(
+        config, Authenticator(config.oidc, JwksKeySource(lambda: JWKS)), service, ConfigService(configs), imports
+    )
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
-    return Context(client, service, store, configs, storage, sky, config)
+    return Context(client, service, store, configs, storage, sky, config, imports)
 
 
 @pytest.fixture
