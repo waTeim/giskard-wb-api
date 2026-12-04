@@ -104,6 +104,19 @@ def logical_files(index: dict[str, Any]) -> dict[str, int]:
     return out
 
 
+def own_files(index: dict[str, Any], run_id: str) -> set[str]:
+    """Paths of a published workspace whose bytes the run `run_id` wrote: loose files it
+    published, and members of archives it published."""
+    files = index.get('files') or {}
+
+    def mine(entry: Any) -> bool:
+        return isinstance(entry, dict) and (entry.get('from') or {}).get('run') == run_id
+
+    out = {p for p, e in files.items() if mine(e) and 'members' not in e}
+    out |= {p for p, a in (index.get('archiveMembers') or {}).items() if mine(files.get(a))}
+    return out
+
+
 def results_root(run: dict[str, Any]) -> str | None:
     """The prefix the trainer's results store id must name, or None if the run's results
     prefix isn't `<root>runs/<id>/outputs/`."""

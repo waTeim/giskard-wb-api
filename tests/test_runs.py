@@ -254,6 +254,63 @@ async def test_fails_the_run_and_records_the_error_when_launch_fails(ctx):
     assert 'No Lambda capacity' in run['execution']['lastError']
 
 
+async def test_a_job_skypilot_could_not_place_is_unscheduled_and_can_be_started_again(ctx):
+    run = await start_run(ctx)
+    reason = '[sky.exceptions.ResourcesUnavailableError] Catalog does not contain any instances'
+    ctx.sky.jobs[100] = SkyJob(100, status='FAILED_PRECHECKS', failure_reason=reason)
+    await ctx.service.reconcile()
+    status = (await call(ctx, 'GET', f'/api/runs/{run["id"]}/status')).json()
+    assert status['state'] == 'unscheduled'
+    assert 'Start the run again' in status['message'] and reason in status['lastError']
+    # Not active, so it is no longer polled; still editable, like a draft.
+    assert ctx.store.list_active() == []
+    assert (await call(ctx, 'PATCH', f'/api/runs/{run["id"]}', {'name': 'retry'})).status_code == 200
+
+    res = await call(ctx, 'POST', f'/api/runs/{run["id"]}/start')
+    assert res.status_code == 202
+    await ctx.service.idle()
+    ex = ctx.store.get(run['id'])['execution']
+    assert ex['state'] == 'queued' and ex['skyJobId'] == 101
+    assert [a['skyJobId'] for a in ex['previousAttempts']] == [100]
+    assert ex['previousAttempts'][0]['skyStatus'] == 'FAILED_PRECHECKS'
+    assert 'lastError' not in ex
+    assert len(ctx.sky.launches) == 2
+
+
+async def test_a_job_that_lost_its_resources_after_starting_has_failed(ctx):
+    run = await start_run(ctx)
+    ctx.sky.set_status(100, 'FAILED_NO_RESOURCE', 'preempted')
+    await ctx.service.reconcile()
+    assert ctx.store.get(run['id'])['execution']['state'] == 'failed'
+
+
+async def test_a_launch_without_capacity_leaves_the_run_unscheduled(ctx):
+    async def no_capacity(job_name, task):
+        raise RuntimeError('ResourcesUnavailableError: no A10 available')
+
+    ctx.sky.launch = no_capacity
+    run = await start_run(ctx)
+    assert run['execution']['state'] == 'unscheduled'
+
+
+async def test_a_restart_turns_runs_that_failed_for_lack_of_capacity_into_unscheduled_ones(ctx):
+    run = await start_run(ctx)
+    ctx.sky.jobs[100] = SkyJob(100, status='FAILED_SETUP')
+    other = await start_run(ctx)
+    for id, sky_status in ((run['id'], 'FAILED_PRECHECKS'), (other['id'], 'FAILED_SETUP')):
+
+        def failed(r, sky_status=sky_status):
+            r['execution'].update(state='failed', skyStatus=sky_status, finishedAt=now())
+            r['publication'] = {'state': 'missing'}
+            return r
+
+        ctx.store.update(id, failed)
+    ctx.service.reset_interrupted_work()
+    converted = ctx.store.get(run['id'])
+    assert converted['execution']['state'] == 'unscheduled' and 'publication' not in converted
+    assert ctx.store.get(other['id'])['execution']['state'] == 'failed'
+
+
 async def test_returns_logs_from_skypilot(ctx):
     run = await create_run(ctx)
     assert (await call(ctx, 'GET', f'/api/runs/{run["id"]}/logs')).status_code == 409

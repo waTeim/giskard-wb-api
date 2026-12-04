@@ -72,6 +72,8 @@ Where the values come from:
   prototypes never froze.
 - A checkpoint is `forkable` when it comes before the freeze and the lineage's resolved config was
   found.
+- `own` (incremental runs, workbench 0.6.1) is true for a lineage the run itself trained, and
+  false for one it only inherited from an ancestor. The run's own lineages are listed first.
 
 The parent must be in a terminal state, otherwise you get `409 invalid_state`. A run with no
 checkpoints, such as an aborted run that uploaded nothing, returns no lineages.

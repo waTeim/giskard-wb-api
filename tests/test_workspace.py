@@ -199,6 +199,8 @@ async def test_extends_an_incremental_run_from_its_provenance(ctx):
     assert res.status_code == 200, res.text
     view = res.json()
     assert view['workspace'] == 'incremental'
+    # The fork's own history comes first, so a client offers it by default.
+    assert [(l['artifactLabel'], l['own']) for l in view['lineages']] == [('j40_plus5', True), ('j40', False)]
     lineages = {l['artifactLabel']: l for l in view['lineages']}
     # The anchor's history is listed too, though only the anchor's outputs hold its files.
     assert [c['epoch'] for c in lineages['j40']['checkpoints']] == [1, 2]

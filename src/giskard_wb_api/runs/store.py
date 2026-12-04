@@ -85,6 +85,10 @@ class RunStore:
         ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def list_failed(self) -> list[Run]:
+        rows = self._db.execute("SELECT data FROM runs WHERE state = 'failed'").fetchall()
+        return [json.loads(r[0]) for r in rows]
+
     def list_collecting(self) -> list[str]:
         """IDs of runs whose result listing is marked as in progress."""
         rows = self._db.execute(

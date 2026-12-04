@@ -10,13 +10,31 @@ from __future__ import annotations
 from typing import Any, Literal, NotRequired, TypedDict
 
 RunState = Literal[
-    'draft', 'submitting', 'queued', 'running', 'stopping', 'stopped', 'succeeded', 'failed', 'aborting', 'aborted'
+    'draft',
+    'submitting',
+    'queued',
+    'running',
+    'stopping',
+    'stopped',
+    'succeeded',
+    'failed',
+    'aborting',
+    'aborted',
+    'unscheduled',
 ]
 
 # States in which a SkyPilot job may exist and must be tracked.
 ACTIVE_STATES: frozenset[str] = frozenset({'submitting', 'queued', 'running', 'stopping', 'aborting'})
 
 TERMINAL_STATES: frozenset[str] = frozenset({'stopped', 'succeeded', 'failed', 'aborted'})
+
+# States in which a run's inputs can be edited and the run (re)started. `unscheduled`:
+# SkyPilot could not place the job (no capacity), so nothing ran and it can simply be
+# started again, keeping its parent, settings and history.
+STARTABLE_STATES: frozenset[str] = frozenset({'draft', 'unscheduled'})
+
+# SkyPilot statuses of a managed job that never got its compute.
+UNPLACED_SKY_STATUSES: frozenset[str] = frozenset({'FAILED_PRECHECKS', 'FAILED_NO_RESOURCE'})
 
 
 class ObjectRef(TypedDict):

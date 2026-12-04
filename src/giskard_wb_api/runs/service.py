@@ -27,7 +27,7 @@ from ..storage import ObjectStorage
 from ..timeutil import from_epoch, iso, now, parse
 from . import extension as ext
 from . import workspace as ws
-from .model import ACTIVE_STATES, TERMINAL_STATES, ObjectRef, Run, RunState, config_entries, is_active
+from .model import ACTIVE_STATES, STARTABLE_STATES, TERMINAL_STATES, UNPLACED_SKY_STATUSES, ObjectRef, Run, RunState, config_entries, is_active
 from .store import RunStore
 from .validation import MAX_CONFIGS
 
@@ -97,6 +97,8 @@ def map_sky_status(run: Run, status: str | None) -> RunState | None:
             return 'aborted'
         case 'SUCCEEDED':
             return 'stopped' if ex.get('stopRequestedAt') else 'succeeded'
+        case s if s in UNPLACED_SKY_STATUSES and 'startedAt' not in ex:
+            return 'aborted' if ex.get('abortRequestedAt') else 'unscheduled'
         case _:
             return 'failed' if status and status.startswith('FAILED') else None
     if ex.get('abortRequestedAt'):
@@ -104,6 +106,15 @@ def map_sky_status(run: Run, status: str | None) -> RunState | None:
     if ex.get('stopRequestedAt'):
         return 'stopping'
     return state
+
+
+def _previous_attempts(ex: dict[str, Any]) -> list[dict[str, Any]]:
+    """`execution.previousAttempts` with the attempt in `ex` (if it was submitted) appended."""
+    attempts = list(ex.get('previousAttempts', []))
+    if 'submittedAt' in ex:
+        keys = ('skyJobId', 'skyStatus', 'submittedAt', 'finishedAt', 'message')
+        attempts.append({k: ex[k] for k in keys if k in ex})
+    return attempts
 
 
 class RunService:
@@ -258,7 +269,7 @@ class RunService:
 
     async def update(self, principal: Principal, id: str, patch: dict[str, Any]) -> Run:
         before = self.get(principal, id)
-        if before['execution']['state'] != 'draft':
+        if before['execution']['state'] not in STARTABLE_STATES:
             raise ApiError(409, 'run_not_editable', f'Run inputs cannot be changed in state {before["execution"]["state"]}')
         await self._validate_inputs(patch)
         if 'destination' in patch:
@@ -268,7 +279,7 @@ class RunService:
         conflict: list[str] = []
 
         def apply(run: Run) -> Run | None:
-            if run['execution']['state'] != 'draft':
+            if run['execution']['state'] not in STARTABLE_STATES:
                 conflict.append(run['execution']['state'])
                 return None
             run.update(patch)  # type: ignore[typeddict-item]
@@ -284,7 +295,7 @@ class RunService:
     def delete(self, principal: Principal, id: str) -> None:
         self.get(principal, id)
         outcome = self._store.delete_if(
-            id, lambda run: run['execution']['state'] == 'draft' or run['execution']['state'] in TERMINAL_STATES
+            id, lambda run: run['execution']['state'] in STARTABLE_STATES | TERMINAL_STATES
         )
         if outcome == 'not_found':
             raise not_found()
@@ -294,13 +305,15 @@ class RunService:
     # -------------------------------------------------------------- execution
 
     async def start(self, principal: Principal, id: str) -> Run:
-        """Moves a draft run to `submitting` and submits it in the background.
+        """Moves a draft or unscheduled run to `submitting` and submits it in the background.
 
-        Retried calls are idempotent: a run that has already left `draft` is
-        returned unchanged and never resubmitted.
+        Retried calls are idempotent: a run that has already left those states is
+        returned unchanged and never resubmitted. Restarting an unscheduled run keeps
+        its earlier attempt in `execution.previousAttempts`.
         """
         run = self.get(principal, id)
-        if run['execution']['state'] != 'draft':
+        state = run['execution']['state']
+        if state not in STARTABLE_STATES:
             return run
 
         # Inputs may have been removed from storage since the run was defined.
@@ -310,7 +323,7 @@ class RunService:
 
         def submit(r: Run) -> Run | None:
             nonlocal transitioned
-            if r['execution']['state'] != 'draft':
+            if r['execution']['state'] != state:
                 return None
             # Lock the saved configs in this transaction: once the run has left draft,
             # they can never change. A config deleted since validation aborts the start.
@@ -319,7 +332,10 @@ class RunService:
                 details = [f'saved config {id} does not exist' for id in missing]
                 raise ApiError(422, 'invalid_run', 'Run definition rejected', details)
             transitioned = True
+            previous = _previous_attempts(r['execution'])
+            r.pop('workspace', None)  # type: ignore[misc]
             r['execution'] = {
+                **({'previousAttempts': previous} if previous else {}),
                 'state': 'submitting',
                 'skyJobName': job_name(self._config, r['id']),
                 'submittedAt': now(),
@@ -483,14 +499,20 @@ class RunService:
         except Exception:
             log.warning('SkyPilot job lookup failed for run %s', id, exc_info=True)
             return None
-        return min((j.job_id for j in jobs), default=None)
+        # A restarted run reuses its job name; its earlier attempts' jobs aren't this one.
+        run = self._store.get(id)
+        earlier = {a.get('skyJobId') for a in ((run or {}).get('execution') or {}).get('previousAttempts', [])}
+        return min((j.job_id for j in jobs if j.job_id not in earlier), default=None)
 
     def _fail(self, id: str, message: str) -> None:
         log.warning('run %s failed: %s', id, message)
 
+        # Nothing ran when SkyPilot found no capacity, so the run can just be started again.
+        unplaced = 'ResourcesUnavailableError' in message
+
         def fail(r: Run) -> Run:
             ex = r['execution']
-            ex['state'] = 'failed'
+            ex['state'] = 'unscheduled' if unplaced else 'failed'
             ex['lastError'] = message
             ex['message'] = message
             ex['finishedAt'] = now()
@@ -680,6 +702,11 @@ class RunService:
                     reason = f': {job.failure_reason}' if job.failure_reason else ''
                     ex['message'] = f'Training job failed ({job.status}){reason}'
                     ex['lastError'] = ex['message']
+                case 'unscheduled':
+                    reason = f': {job.failure_reason}' if job.failure_reason else ''
+                    ex['message'] = f'SkyPilot could not place the job ({job.status}){reason}. Start the run again to retry'
+                    ex['lastError'] = ex['message']
+                    ex['finishedAt'] = from_epoch(job.end_at) if job.end_at else now()
                 case 'aborted':
                     ex['message'] = (
                         'SkyPilot confirmed the job was cancelled'
@@ -775,7 +802,13 @@ class RunService:
                 where = ws.resolve(provenance, path)
                 return await self._storage.get_text(*where, max_bytes) if where else None
 
-            return await ext.inspect_files(ws.logical_files(provenance), read)
+            lineages = await ext.inspect_files(ws.logical_files(provenance), read)
+            # The run's own histories first: a client offers the first one by default.
+            own = ws.own_files(provenance, run['id'])
+            for lineage in lineages:
+                paths = [c.path for c in lineage.checkpoints] + ([lineage.latest.path] if lineage.latest else [])
+                lineage.own = any(p in own for p in paths)
+            return sorted(lineages, key=lambda l: not l.own)
         except ApiError:
             raise
         except Exception:
@@ -1063,6 +1096,20 @@ class RunService:
 
         for id in self._store.list_collecting():
             self._store.update(id, clear)
+
+        # Runs that failed before 0.6.1 only because SkyPilot couldn't place them.
+        def unplaced(r: Run) -> Run | None:
+            ex = r['execution']
+            if ex['state'] != 'failed' or ex.get('skyStatus') not in UNPLACED_SKY_STATUSES or 'startedAt' in ex:
+                return None
+            if (r.get('publication') or {}).get('state', 'missing') != 'missing':
+                return None
+            ex['state'] = 'unscheduled'
+            r.pop('publication', None)  # type: ignore[misc]
+            return r
+
+        for run in self._store.list_failed():
+            self._store.update(run['id'], unplaced)
 
     def _background(self, key: str, fn: Callable[[], Awaitable[None]]) -> None:
         if key in self._in_flight:

@@ -55,6 +55,8 @@ Redirects to Keycloak. There is no username/password form in the app.
   - **Continue** is offered when a lineage has `latest`.
   - **Fork** shows a lineage picker (only when there are several) and an epoch picker. Only
     `forkable` epochs are enabled, and `freezeEpoch` is marked. It also asks for "more epochs".
+    Preselect the run's own lineage (`own: true`, listed first), not an ancestor's; label
+    inherited ones as such, e.g. "j41a · inherited".
   - Both prefill compute from the parent. Prompt for a longer `maxRuntimeMinutes`, since the
     inherited limit is usually too short.
   - On a run with `extension`, show "Fork of <parent> at epoch E (+N)" or "Continuation of
@@ -113,7 +115,8 @@ Built into the page (no browser dialogs):
 ## Run states
 
 `draft → submitting → queued → running → succeeded | failed`; also `stopping → stopped` and
-`aborting → aborted`.
+`aborting → aborted`. `queued → unscheduled → (Start) submitting` when SkyPilot can't place the
+job, e.g. no A10 in Lambda's catalog at that moment (workbench 0.6.1).
 
 | State | Badge tone | Actions offered |
 |---|---|---|
@@ -127,9 +130,15 @@ Built into the page (no browser dialogs):
 | `stopped` | neutral-success | Delete, Duplicate |
 | `failed` | error | Delete, Duplicate |
 | `aborted` | neutral | Delete, Duplicate |
+| `unscheduled` | warning | **Start again** (primary), Edit, Delete |
 
 Active states (the run must be polled) are `submitting`, `queued`, `running`, `stopping` and
-`aborting`. Terminal states are `succeeded`, `failed`, `stopped` and `aborted`. Colour must not be the
+`aborting`. Terminal states are `succeeded`, `failed`, `stopped` and `aborted`.
+
+`unscheduled` is neither: nothing ran, so the run can be edited (e.g. another GPU type) and started
+again with `POST /start`, keeping its parent, configs and trainer. It is the way to retry a fork or
+continuation; Duplicate would lose the parent. Show `message` (it carries SkyPilot's reason) and
+the count of `execution.previousAttempts`. Colour must not be the
 only signal: badges carry the state's name, and in-progress badges also get an icon.
 
 ## Authentication
@@ -163,9 +172,9 @@ Base URL from config. JSON in and out. All `/api` endpoints require the bearer t
 | `GET` | `/api/runs?limit=50&offset=0&mine=true` | 200 `{runs, total, limit, offset}` | List runs, newest first. `limit` 1 to 200 |
 | `POST` | `/api/runs` | 201 run | Create a draft |
 | `GET` | `/api/runs/{id}` | 200 run | Full run |
-| `PATCH` | `/api/runs/{id}` | 200 run | Change any top-level field (`draft` only) |
+| `PATCH` | `/api/runs/{id}` | 200 run | Change any top-level field (`draft` or `unscheduled` only) |
 | `DELETE` | `/api/runs/{id}` | 204 | `draft` or terminal only |
-| `POST` | `/api/runs/{id}/start` | 202 status | Start a draft. Safe to retry |
+| `POST` | `/api/runs/{id}/start` | 202 status | Start a draft or an `unscheduled` run. Safe to retry |
 | `POST` | `/api/runs/{id}/stop` | 202 status | Graceful stop |
 | `POST` | `/api/runs/{id}/abort` | 202 status | Immediate cancel |
 | `GET` | `/api/runs/{id}/status` | 200 status | Lightweight state, for polling |
@@ -233,7 +242,7 @@ outside the chosen location: the API rejects it anyway (`404`/`400`).
 Optional fields are omitted rather than sent as `null`.
 ```ts
 type RunState = 'draft' | 'submitting' | 'queued' | 'running' | 'stopping' | 'stopped'
-  | 'succeeded' | 'failed' | 'aborting' | 'aborted';
+  | 'succeeded' | 'failed' | 'aborting' | 'aborted' | 'unscheduled';
 
 type ConfigEntry =
   | { format: 'json'; value: object }
@@ -256,6 +265,9 @@ interface Run {
     skyJobName?: string; skyJobId?: number; skyStatus?: string;
     submittedAt?: string; startedAt?: string; finishedAt?: string; lastCheckedAt?: string;
     statusUncertain?: boolean; stopRequestedAt?: string; abortRequestedAt?: string;
+    // Earlier attempts of an unscheduled run that was started again, oldest first.
+    previousAttempts?: { skyJobId?: number; skyStatus?: string; submittedAt?: string;
+                         finishedAt?: string; message?: string }[];
     cancellation?: { requestedAt: string; accepted: boolean; error?: string };
   };
   resultsListing: { collecting: boolean; collectedAt?: string; truncated: boolean; error?: string; objects: ResultObject[] };

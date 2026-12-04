@@ -80,6 +80,9 @@ class Lineage:
     epochs: int | None = None
     min_moving_epochs: int | None = None
     max_moving_epochs: int | None = None
+    # Whether the run being inspected trained this history itself (wrote any of its
+    # checkpoints), as opposed to inheriting it from an ancestor; None if unknown.
+    own: bool | None = None
 
     def view(self) -> dict[str, Any]:
         return _without_none(
@@ -91,6 +94,7 @@ class Lineage:
                 'minMovingEpochs': self.min_moving_epochs,
                 'maxMovingEpochs': self.max_moving_epochs,
                 'freezeEpoch': self.freeze_epoch,
+                'own': self.own,
                 'latest': {'path': self.latest.path, 'size': self.latest.size} if self.latest else None,
                 'checkpoints': [
                     {'epoch': c.epoch, 'path': c.path, 'size': c.size, 'forkable': self.forkable(c.epoch)}
