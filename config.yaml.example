@@ -92,6 +92,11 @@ storage:
   #     - {location: r2:giskard-scratch/runs, label: Scratch (R2)}
   results_location: giskard-results/runs                  # required
   presign_ttl_seconds: 900
+  # Where the server stores model bundles (docs/model_bundles.md); the first is the
+  # default, used for automatic bundles. Bundles are disabled without any.
+  # bundle_locations:
+  #   - r2:giskard-models/bundles
+  #   - {location: minio:giskard-models/bundles, label: Models (MinIO)}
 
 runs:
   # GPU types and the counts callers may request: a list of counts, or

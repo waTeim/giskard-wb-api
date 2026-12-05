@@ -8,9 +8,10 @@ from fastapi.responses import JSONResponse, Response
 from ..auth import Principal
 from ..config import Config
 from ..deps import json_body, principal
+from . import bundle as bdl
 from .model import Run
 from .service import RunService
-from .validation import CreateRun, ExtendRun, ListQuery, LogsQuery, UpdateRun
+from .validation import BundleRequest, BundleSampling, CreateRun, ExtendRun, ListQuery, LogsQuery, UpdateRun
 
 def _without_none(values: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in values.items() if v is not None}
@@ -102,6 +103,20 @@ def run_router(service: RunService, config: Config) -> APIRouter:
     @router.get('/{id}/checkpoints')
     async def run_checkpoints(id: str, caller: Principal = Caller):
         return await service.checkpoints(caller, id)
+
+    @router.get('/{id}/bundles')
+    async def run_bundles(id: str, caller: Principal = Caller):
+        return service.bundles(caller, id)
+
+    @router.get('/{id}/bundles/choices')
+    async def run_bundle_choices(id: str, request: Request, caller: Principal = Caller):
+        q = BundleSampling.model_validate(dict(request.query_params))
+        return await service.bundle_choices(caller, id, bdl.Sampling(**q.model_dump()))
+
+    @router.post('/{id}/bundles')
+    async def create_bundle(id: str, request: Request, caller: Principal = Caller):
+        q = BundleRequest.model_validate(await json_body(request, {}))
+        return JSONResponse(await service.create_bundle(caller, id, **q.model_dump()), status_code=202)
 
     @router.get('/{id}/clade')
     async def run_clade(id: str, caller: Principal = Caller):

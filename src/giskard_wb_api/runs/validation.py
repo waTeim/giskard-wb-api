@@ -307,3 +307,24 @@ class ListQuery(BaseModel):
 
 class LogsQuery(BaseModel):
     tail: int = Field(1000, ge=1, le=20000)
+
+
+class BundleSampling(BaseModel):
+    """Which checkpoint a sampled history keeps per refresh interval (docs/model_bundles.md)."""
+
+    model_config = ConfigDict(extra='forbid')
+    pick: Literal['last', 'random', 'median'] = 'last'
+    margin: int = Field(0, ge=0, le=100)
+    seed: int = Field(0, ge=0, le=2**31 - 1)
+    metric: str = Field('val_alignment_loss', pattern=r'^[A-Za-z0-9_]{1,128}$')
+
+
+class BundleRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    lineage: str | None = Field(None, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,199}$')
+    history: Literal['none', 'sampled', 'all'] = 'none'
+    dataset: bool = False
+    caches: bool = False
+    ancestors: bool = False  # with a history: reach back through forks to the clade anchor
+    sampling: BundleSampling | None = None  # with history: sampled
+    location: str | None = Field(None, max_length=1024)  # a bundle location id; else the default

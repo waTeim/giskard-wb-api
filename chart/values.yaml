@@ -66,6 +66,7 @@ config:
     results_location: ""            # required, e.g. giskard-results/runs
     staging_locations: []           # optional, e.g. [minio:giskard-staging]; enables /api/imports (docs/imports.md)
     presign_ttl_seconds: 900
+    bundle_locations: []            # optional, e.g. [r2:giskard-models/bundles]; the first is the default; enables model bundles (docs/model_bundles.md)
 
   runs:
     # Required: GPU type -> allowed counts, or {counts, label}. No defaults here:

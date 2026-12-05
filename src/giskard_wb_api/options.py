@@ -68,6 +68,11 @@ def build_options(config: Config) -> dict[str, Any]:
         ],
         # Where imports are staged from (docs/imports.md); empty when imports are disabled.
         'stagingLocations': [_location(loc) for loc in config.staging_locations],
+        # Where model bundles are stored (docs/model_bundles.md); a bundle request picks one
+        # with `location: <id>`, else the default is used. Empty when bundles are disabled.
+        'bundleLocations': [
+            {**_location(loc), 'default': i == 0} for i, loc in enumerate(config.bundle_locations)
+        ],
         'limits': {
             'maxRuntimeMinutes': config.max_runtime_minutes,
             'maxInlineConfigBytes': config.max_inline_config_bytes,

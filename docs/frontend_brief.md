@@ -49,6 +49,43 @@ Redirects to Keycloak. There is no username/password form in the app.
   - A visible warning when `statusUncertain` is true: "Status may be out of date: the last check
     against SkyPilot failed".
   - When `cancellation.accepted` is false, show `cancellation.error` and offer **Retry abort**.
+- **Model bundles** (runs with a recorded incremental publication, when `GET /bundles` says
+  `enabled`): a section listing the run's bundles by `name`. For each, show the state, the
+  location (by its `options.bundleLocations` label), `size`,
+  `verification` (warn on `fail`) and a **Download** link (`url`). Poll while one is
+  `building`, and show `error` on a failed one. Offer **Build bundle**: lineage (default:
+  the run's own), location (a dropdown of `options.bundleLocations`, `default` preselected;
+  hide it when there is only one), **Checkpoint history**, "Include dataset" and "Include caches".
+  Fill the dialog from `GET /bundles/choices` when it opens:
+  - **Checkpoint history** is a radio group:
+    - **None** (`none`, the default);
+    - **Sampled — for PC history** (`sampled`), labelled with its epochs
+      (e.g. "10 checkpoints: 345, 350 … 390"), and recommended when history is wanted;
+    - **All checkpoints** (`all`), marked as the maximum.
+  - **Sampling** controls, shown when Sampled is chosen:
+    - "Pick" select: Last before refresh (`last`), Random (`random`, with a seed field and a
+      re-roll button), Median of a metric (`median`);
+    - "Stay N epochs from refreshes" (`margin`, 0–3 is typical);
+    - "Metric" for median: a select of common ones (`val_alignment_loss` (default),
+      `context_predictor_to_future_centroid_top1`,
+      `context_predictor_to_future_centroid_balanced_accuracy`, `prototype_nll_val`) plus free
+      text.
+
+    On every change, refetch `GET /bundles/choices?pick=&margin=&seed=&metric=` (debounced) to
+    show the picked epochs, and for median their `metricValues`. Send the same fields as
+    `sampling` in the POST.
+  - **Back to the clade anchor** (`ancestors: true`) is a checkbox, enabled when a history is
+    chosen and `options.ancestors.path` is non-empty:
+    - label it with the path, e.g. "Include j41a_plus150 (to epoch 340) and j41a (to epoch 180)";
+    - show the size of the chosen history with ancestors: `options.ancestors.sampled` or `.all`,
+      with `epochs` for sampled;
+    - a ready bundle lists `ancestry`; show it.
+  - **Sizes:** show each choice's size (`bytes`, before compression) next to it. Disable an
+    option with `available: false` and show its `reason` as a tooltip.
+  - **Dataset and caches:** their sizes are what each would add.
+
+  Default bundles appear without any request, once a run publishes a verified model. A
+  ready sampled bundle lists `historyEpochs`; show them.
 - **Extend** (terminal runs, in the header): a dialog that calls `GET /checkpoints`, then
   `POST /extend`, and opens the new draft in the form for review. See
   [run_extension.md](run_extension.md) for the full behaviour.
@@ -183,6 +220,9 @@ Base URL from config. JSON in and out. All `/api` endpoints require the bearer t
 | `GET` | `/api/runs/{id}/results` | 200 results | Last listing, with download URLs |
 | `GET` | `/api/runs/{id}/checkpoints` | 200 checkpoints | Terminal runs only (`409` otherwise). Training histories and their resumable checkpoints, for the Extend dialog |
 | `GET` | `/api/runs/{id}/clade` | 200 clade | The clade the run belongs to, with all its published members. `404 not_found` if it belongs to none. See "Clades" |
+| `GET` | `/api/runs/{id}/bundles` | 200 bundles | The run's model bundles: one `.tar.gz` each, stored in the bundle location; ready ones carry a presigned `url`. `enabled: false` if no bundle location is configured. See [model_bundles.md](model_bundles.md) |
+| `GET` | `/api/runs/{id}/bundles/choices?pick=&margin=&seed=&metric=` | 200 choices | For the Build bundle dialog (sampled histories picked as the query says; `options.sampling` echoes it, and a median adds `metricValues`): each bundleable lineage (`lineage`, `artifactLabel`, `own`, `verification`) with `options.history.{none,sampled,all}` (whole-bundle `{available, files, bytes}`; `sampled` adds `epochs`), `options.ancestors` (`path` of `{lineage, throughEpoch}`, and whole-bundle `sampled`/`all` reaching back to the clade anchor), `options.dataset` and `options.caches` (what they add). Unavailable options carry `reason`. Reads provenance (and, for median, epoch metrics): call when the dialog opens and on sampling changes (debounced); don't poll. See [model_bundles.md](model_bundles.md#choices) |
+| `POST` | `/api/runs/{id}/bundles` | 202 bundle | Build a bundle. Body `{lineage?, history?: 'none'\|'sampled'\|'all', sampling?: {pick?: 'last'\|'random'\|'median', margin?, seed?, metric?}, ancestors?, dataset?, caches?, location?}` (`location`: a `bundleLocations` id; else the default). Returns the existing one if it is ready or building in that location. `409 bundles_disabled` / `409 no_bundle`, `422 invalid_bundle` for an unknown location, `404` for an unknown lineage |
 | `POST` | `/api/runs/{id}/extend` | 201 run | New draft that forks or continues the run. Body `{mode: 'fork', fromEpoch, moreEpochs, lineage?, maxMovingEpochs?, artifactLabel?, runName?, name?, trainer?, compute?, destination?}` or `{mode: 'continue', name?, trainer?, compute?, destination?}`. `422 not_extendable` with the reason in `details` |
 | `GET` | `/api/options` | 200 options | Dropdown data: GPUs and counts, stores, approved trainer/dataset/config locations, results destinations, limits. Fetch once per session |
 | `GET` | `/api/browse?kind=&location=&path=&limit=&cursor=` | 200 listing | One folder level of a location, for file pickers |
@@ -217,7 +257,7 @@ Base URL from config. JSON in and out. All `/api` endpoints require the bearer t
 
 ### Options
 `{gpus: [{type, label, counts}], stores: [{name, label, default}], trainerLocations, datasetLocations,
-configLocations: [Location], resultsLocations: [Location & {default}], limits: {maxRuntimeMinutes, maxInlineConfigBytes, maxConfigs, maxAssets}, defaults: {entrypoint}}`,
+configLocations: [Location], resultsLocations: [Location & {default}], stagingLocations: [Location], bundleLocations: [Location & {default}], limits: {maxRuntimeMinutes, maxInlineConfigBytes, maxConfigs, maxAssets}, defaults: {entrypoint}}`,
 where `Location` is `{id, label, description?, store, bucket, prefix}`. Show `label` in dropdowns and
 `description` as help text. Picking a location fills the reference's `store` and `bucket` and prefills
 the key or prefix with `prefix`. Pick the GPU count from the chosen GPU's `counts`. Offer

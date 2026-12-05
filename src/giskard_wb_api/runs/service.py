@@ -14,7 +14,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from ..auth import Principal
@@ -25,6 +25,7 @@ from ..skypilot.client import SkyJob, SkyPilotClient
 from ..skypilot.task import build_task, job_name, paths_of, run_paths
 from ..storage import ObjectStorage
 from ..timeutil import from_epoch, iso, now, parse
+from . import bundle as bdl
 from . import extension as ext
 from . import workspace as ws
 from .model import ACTIVE_STATES, STARTABLE_STATES, TERMINAL_STATES, UNPLACED_SKY_STATUSES, ObjectRef, Run, RunState, config_entries, is_active
@@ -33,6 +34,7 @@ from .validation import MAX_CONFIGS
 
 MAX_RESULT_OBJECTS = 10_000
 # Largest provenance.json read back from storage (it lists every file of a workspace).
+MAX_EPOCH_METRICS_BYTES = 256 * 1024 * 1024
 MAX_PROVENANCE_BYTES = 64 * 1024 * 1024
 # A submission with no recorded SkyPilot request after this long is considered lost.
 LOST_SUBMISSION_SECONDS = 2 * 60
@@ -115,6 +117,14 @@ def _previous_attempts(ex: dict[str, Any]) -> list[dict[str, Any]]:
         keys = ('skyJobId', 'skyStatus', 'submittedAt', 'finishedAt', 'message')
         attempts.append({k: ex[k] for k in keys if k in ex})
     return attempts
+
+
+# The server itself, for work it starts on its own (e.g. bundling a newly published model).
+_SYSTEM = Principal('giskard-wb-api', 'system', None, ())
+
+
+def _without_none_values(values: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in values.items() if v is not None}
 
 
 class RunService:
@@ -827,6 +837,281 @@ class RunService:
             'lineages': [l.view() for l in lineages],
         }
 
+    # ---------------------------------------------------------------- bundles
+
+    def bundles(self, principal: Principal, id: str) -> dict[str, Any]:
+        """The run's model bundles (docs/model_bundles.md), ready ones with a download URL."""
+        run = self.get(principal, id)
+        ttl = self._config.presign_ttl_seconds
+        expires_at = from_epoch(time.time() + ttl)
+        out = []
+        for b in run.get('bundles', []):  # type: ignore[typeddict-item]
+            view = dict(b)
+            if b['state'] == 'ready':
+                o = b['object']
+                view |= {'url': self._storage.presign_get(o['store'], o['bucket'], o['key'], ttl), 'expiresAt': expires_at}
+            out.append(view)
+        return {'runId': id, 'enabled': bool(self._config.bundle_locations), 'bundles': out}
+
+    async def bundle_choices(
+        self, principal: Principal, id: str, sampling: bdl.Sampling = bdl.Sampling()
+    ) -> dict[str, Any]:
+        """For the build dialog: each lineage that can be bundled, with what every option would
+        hold (files and bytes; for `history: sampled`, its epochs as `sampling` picks them)."""
+        run = self.get(principal, id)
+        if not self._config.bundle_locations:
+            raise ApiError(409, 'bundles_disabled', 'No bundle location is configured (storage.bundle_locations)')
+        if not self._incremental(run) or (run.get('publication') or {}).get('state') != 'published':
+            raise ApiError(409, 'no_bundle', 'Only runs with a recorded incremental publication have model bundles')
+        lineages = await self._lineages(run)
+        provenance = await self._provenance(run)
+        assert provenance is not None
+        files = ws.logical_files(provenance)
+        out = []
+        for l in lineages:
+            if f'branches/{l.checkpoint_dir}.brancher.pt' not in files:
+                continue
+            path = self._ancestry(run, l.checkpoint_dir, lineages)
+            metrics = await self._epoch_metrics(provenance, l, path, sampling)
+            out.append({
+                'lineage': l.checkpoint_dir,
+                'artifactLabel': l.artifact_label,
+                'own': l.own,
+                'verification': self._verification(provenance, l),
+                'options': bdl.choices(provenance, l.checkpoint_dir, l.run_name, path, sampling, metrics),
+            })
+        return {'runId': id, 'lineages': out}
+
+    async def _epoch_metrics(
+        self, provenance: dict[str, Any], lineage: ext.Lineage, path: tuple[bdl.Segment, ...], sampling: bdl.Sampling
+    ) -> dict[int, float] | None:
+        """For a median pick: epoch -> `sampling.metric` along the lineage and its `path`, each
+        segment's values from its training run's jepa_metrics.jsonl, within its epochs."""
+        if sampling.pick != 'median':
+            return None
+        files = ws.logical_files(provenance)
+        segments = [bdl.Segment(lineage.checkpoint_dir, None, lineage.run_name), *path]
+        out: dict[int, float] = {}
+        for i, seg in enumerate(segments):
+            source = bdl.EPOCH_METRICS.format(name=seg.run_name) if seg.run_name else None
+            if source not in files:
+                continue
+            f = bdl.locate(provenance, source)  # type: ignore[arg-type]
+            if f.size > MAX_EPOCH_METRICS_BYTES:
+                continue
+            o = self._storage
+            text = await asyncio.to_thread(lambda: o.open_read(f.store, f.bucket, f.key, f.first, f.last).read().decode())
+            floor = segments[i + 1].through if i + 1 < len(segments) else None
+            for epoch, value in bdl.epoch_metric(text, sampling.metric).items():
+                if seg.holds(epoch) and (floor is None or epoch > floor):
+                    out.setdefault(epoch, value)
+        return out
+
+    def _ancestry(self, run: Run, stem: str, lineages: Sequence[ext.Lineage] = ()) -> tuple[bdl.Segment, ...]:
+        """The training path of lineage `stem` back to the clade anchor, nearest ancestor
+        first: for each fork on the way, the parent lineage through the epoch it was forked
+        from. Continuations extend a lineage in place, so they add no segment. From the
+        extension records of the run and its ancestors."""
+        links: dict[str, tuple[str, int]] = {}  # lineage -> (the lineage it forked from, epoch)
+        seen: set[str] = set()
+        r: Run | None = run
+        while r is not None and r['id'] not in seen:
+            seen.add(r['id'])
+            e = r.get('extension') or {}  # type: ignore[union-attr]
+            source, label, parent_label = e.get('checkpoint'), e.get('artifactLabel'), e.get('parentArtifactLabel')
+            if e.get('mode') == 'fork' and source and label and parent_label and e.get('fromEpoch') is not None:
+                parent_stem = source.removeprefix('branches/').split('.refresh_checkpoints/')[0]
+                if parent_stem.startswith(parent_label):
+                    # A lineage directory is '<label><suffix>', e.g. 'j41a' + '_jepa_k6'.
+                    links.setdefault(label + parent_stem[len(parent_label) :], (parent_stem, int(e['fromEpoch'])))
+            parent = e.get('parentRunId') or (r.get('publication') or {}).get('parent')
+            r = self._store.get(parent) if parent else None
+        names = {l.checkpoint_dir: l.run_name for l in lineages}
+        out: list[bdl.Segment] = []
+        while stem in links and len(out) < len(links):
+            stem, through = links[stem]
+            out.append(bdl.Segment(stem, through, names.get(stem)))
+        return tuple(out)
+
+    @staticmethod
+    def _verification(provenance: dict[str, Any], lineage: ext.Lineage) -> str | None:
+        return next(
+            (l.get('verification') for l in provenance.get('lineages') or [] if l.get('label') == lineage.artifact_label), None
+        )
+
+    async def create_bundle(
+        self,
+        principal: Principal,
+        id: str,
+        lineage: str | None = None,
+        history: bdl.History = 'none',
+        dataset: bool = False,
+        caches: bool = False,
+        location: str | None = None,
+        ancestors: bool = False,
+        sampling: bdl.Sampling | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Starts building a bundle of the run's model in bundle location `location` (an
+        id; else the default), unless an identical one is ready or being built there.
+        Returns its record."""
+        run = self.get(principal, id)
+        cfg = self._config
+        if not cfg.bundle_locations:
+            raise ApiError(409, 'bundles_disabled', 'No bundle location is configured (storage.bundle_locations)')
+        loc = cfg.bundle_location(location)
+        if loc is None:
+            choices = ', '.join(l.id for l in cfg.bundle_locations)
+            raise ApiError(422, 'invalid_bundle', 'Bundle rejected', [f'location must be one of: {choices}'])
+        if not self._incremental(run) or (run.get('publication') or {}).get('state') != 'published':
+            raise ApiError(409, 'no_bundle', 'Only runs with a recorded incremental publication have model bundles')
+        lineages = await self._lineages(run)
+        provenance = await self._provenance(run)
+        assert provenance is not None  # _lineages raised otherwise
+        files = ws.logical_files(provenance)
+        if lineage is None:
+            chosen = next((l for l in lineages if f'branches/{l.checkpoint_dir}.brancher.pt' in files), None)
+            if chosen is None:
+                raise ApiError(409, 'no_bundle', 'The run published no brancher')
+        else:
+            chosen = next((l for l in lineages if l.checkpoint_dir == lineage), None)
+            if chosen is None:
+                known = ', '.join(l.checkpoint_dir for l in lineages) or 'none'
+                raise ApiError(404, 'not_found', f'No lineage {lineage} in this run (lineages: {known})')
+        if isinstance(sampling, dict):
+            sampling = bdl.Sampling(**sampling)
+        if sampling is not None and history != 'sampled':
+            raise ApiError(422, 'invalid_bundle', 'Bundle rejected', ['sampling applies only to history: sampled'])
+        sampling = sampling or bdl.Sampling()
+        path: tuple[bdl.Segment, ...] = ()
+        if ancestors:
+            if history == 'none':
+                raise ApiError(422, 'invalid_bundle', 'Bundle rejected', ['ancestors needs a history: sampled or all'])
+            path = self._ancestry(run, chosen.checkpoint_dir, lineages)
+            if not path:
+                raise ApiError(409, 'no_bundle', f'{chosen.checkpoint_dir} has no ancestors: it starts at the clade anchor')
+        metrics = await self._epoch_metrics(provenance, chosen, path, sampling) if history == 'sampled' else None
+        if metrics is not None and not metrics:
+            raise ApiError(
+                422, 'invalid_bundle', 'Bundle rejected',
+                [f'no epoch of the training path has {sampling.metric} in its jepa_metrics.jsonl'],
+            )
+        try:
+            planned = bdl.plan(
+                provenance, chosen.checkpoint_dir, chosen.run_name, history=history, dataset=dataset, caches=caches,
+                ancestors=path, sampling=sampling, metrics=metrics,
+            )
+        except bdl.BundleError as err:
+            raise ApiError(409, 'no_bundle', str(err)) from None
+        return self._start_bundle(run, provenance, loc, chosen, planned, history, dataset, caches, path, sampling, metrics)
+
+    def _start_bundle(
+        self,
+        run: Run,
+        provenance: dict[str, Any],
+        loc: StorageLocation,
+        lineage: ext.Lineage,
+        planned: list[bdl.BundleFile],
+        history: bdl.History,
+        dataset: bool,
+        caches: bool,
+        path: tuple[bdl.Segment, ...] = (),
+        sampling: bdl.Sampling = bdl.Sampling(),
+        metrics: dict[int, float] | None = None,
+    ) -> dict[str, Any]:
+        stem = lineage.checkpoint_dir
+        label = lineage.artifact_label or stem
+        name = bdl.name(label, run['id'], history, dataset, caches, bool(path), sampling)
+        verification = self._verification(provenance, lineage)
+        sampled = history == 'sampled'
+        epochs = sorted(bdl.sampled_history(ws.logical_files(provenance), stem, path, sampling, metrics)) if sampled else None
+        ancestry = [{'lineage': s.stem, 'throughEpoch': s.through} for s in path] or None
+        record = _without_none_values({
+            'name': name,
+            'lineage': stem,
+            'artifactLabel': lineage.artifact_label,
+            'trainingName': lineage.run_name,
+            'verification': verification,
+            'options': _without_none_values({
+                'history': history, 'sampling': sampling.view() if sampled else None,
+                'ancestors': bool(path), 'dataset': dataset, 'caches': caches,
+            }),
+            'historyEpochs': epochs,
+            'ancestry': ancestry,
+            'location': loc.id,
+            'object': {'store': loc.store, 'bucket': loc.bucket, 'key': loc.prefix + name},
+            'files': len(planned),
+            'contentBytes': sum(f.size for f in planned),
+            'state': 'building',
+            'requestedAt': now(),
+        })
+        started: list[dict[str, Any]] = []
+
+        def add(r: Run) -> Run | None:
+            same = [b for b in r.get('bundles', []) if b['object'] == record['object']]  # type: ignore[typeddict-item]
+            if same and same[0]['state'] in ('building', 'ready'):
+                started.append(same[0])
+                return None
+            r['bundles'] = [b for b in r.get('bundles', []) if b['object'] != record['object']] + [record]  # type: ignore[typeddict-item]
+            return r
+
+        self._store.update(run['id'], add)
+        if started:
+            return started[0]
+        manifest = {
+            'bundle': name, 'runId': run['id'], 'runName': run['name'], 'lineage': stem,
+            'artifactLabel': lineage.artifact_label, 'trainingName': lineage.run_name,
+            'datasetFingerprint': provenance.get('datasetFingerprint'), 'verification': verification,
+            'options': record['options'], 'historyEpochs': epochs, 'ancestry': ancestry, 'createdAt': record['requestedAt'],
+            'files': [f.view() for f in planned],
+            'reportCommand': bdl.report_command(stem, history),
+        }
+        self._background(
+            f'bundle:{run["id"]}:{loc.id}{name}', lambda: self._build_bundle(run['id'], record['object'], name, planned, manifest)
+        )
+        return record
+
+    async def _build_bundle(
+        self, id: str, o: dict[str, str], name: str, planned: list[bdl.BundleFile], manifest: dict[str, Any]
+    ) -> None:
+        run = self._store.get(id)
+        if not any(b['object'] == o for b in (run or {}).get('bundles', [])):  # type: ignore[union-attr]
+            return
+        try:
+            written = await self._storage.write_object(
+                o['store'], o['bucket'], o['key'],
+                lambda out: bdl.write_tar(out, planned, self._storage.open_read, manifest, name),
+            )
+        except Exception as err:
+            log.exception('building bundle %s of run %s failed', name, id)
+            outcome: dict[str, Any] = {'state': 'failed', 'error': _message(err)}
+        else:
+            outcome = {'state': 'ready', 'size': written.size, 'sha256': written.sha256}
+
+        def done(r: Run) -> Run:
+            for b in r.get('bundles', []):  # type: ignore[typeddict-item]
+                if b['object'] == o:
+                    b.update(outcome, finishedAt=now())
+            return r
+
+        self._store.update(id, done)
+
+    async def _bundle_published_lineages(self, id: str) -> None:
+        """After a run's publication: bundles each lineage it trained and verified."""
+        run = self._store.get(id)
+        publication = (run or {}).get('publication') or {}
+        if not run or not self._config.bundle_locations or publication.get('state') != 'published':
+            return
+        if publication.get('exitCode') not in (0, None):
+            return
+        for published in publication.get('lineages') or []:
+            if published.get('verification') == 'fail' or not published.get('summary'):
+                continue
+            stem = published['summary'].removeprefix('branches/').removesuffix('.brancher_summary.json')
+            try:
+                await self.create_bundle(_SYSTEM, id, lineage=stem)
+            except Exception:
+                log.exception('bundling lineage %s of run %s failed', stem, id)
+
     async def extend(self, principal: Principal, id: str, request: dict[str, Any]) -> Run:
         """Creates a draft run that forks or continues the training of finished run `id`.
 
@@ -984,6 +1269,7 @@ class RunService:
         self._store.update(id, record)
         if clade := publication.get('clade'):
             await self._write_clade(clade)
+        await self._bundle_published_lineages(id)
 
     async def _write_clade(self, clade: str) -> None:
         """Writes `clades/<anchor>/clade.json` under the anchor's results root, which
@@ -1096,6 +1382,16 @@ class RunService:
 
         for id in self._store.list_collecting():
             self._store.update(id, clear)
+
+        # Bundles whose build a restart interrupted: request them again to rebuild.
+        def interrupted(r: Run) -> Run | None:
+            building = [b for b in r.get('bundles', []) if b['state'] == 'building']  # type: ignore[typeddict-item]
+            for b in building:
+                b.update(state='failed', error='interrupted by a server restart; request the bundle again', finishedAt=now())
+            return r if building else None
+
+        for id in self._store.list_bundling():
+            self._store.update(id, interrupted)
 
         # Runs that failed before 0.6.1 only because SkyPilot couldn't place them.
         def unplaced(r: Run) -> Run | None:

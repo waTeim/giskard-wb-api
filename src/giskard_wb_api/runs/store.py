@@ -85,6 +85,14 @@ class RunStore:
         ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def list_bundling(self) -> list[str]:
+        """IDs of runs with a model bundle being built."""
+        rows = self._db.execute(
+            "SELECT DISTINCT runs.id FROM runs, json_each(runs.data, '$.bundles') AS b "
+            "WHERE json_extract(b.value, '$.state') = 'building'"
+        ).fetchall()
+        return [r[0] for r in rows]
+
     def list_failed(self) -> list[Run]:
         rows = self._db.execute("SELECT data FROM runs WHERE state = 'failed'").fetchall()
         return [json.loads(r[0]) for r in rows]

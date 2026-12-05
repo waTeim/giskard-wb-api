@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 import boto3
 from boto3.s3.transfer import TransferConfig
@@ -130,6 +132,18 @@ class ObjectStorage(Protocol):
 
     async def delete_object(self, store: str, bucket: str, key: str) -> None: ...
 
+    def open_read(self, store: str, bucket: str, key: str, first: int | None = None, last: int | None = None):
+        """A file-like stream of the object, or of bytes `first`..`last` (inclusive) of it.
+        Blocking: call it from a worker thread."""
+        ...
+
+    async def write_object(
+        self, store: str, bucket: str, key: str, produce: Callable[[BinaryIO], None]
+    ) -> FileRecord:
+        """Streams what `produce` writes (in a worker thread) into a new object. If `produce`
+        raises, the object is not left behind and the error is raised here."""
+        ...
+
 
 class S3Storage:
     """ObjectStorage over the configured stores, one S3Store each."""
@@ -182,6 +196,14 @@ class S3Storage:
 
     async def delete_object(self, store: str, bucket: str, key: str) -> None:
         await asyncio.to_thread(self._get(store).delete, bucket, key)
+
+    def open_read(self, store: str, bucket: str, key: str, first: int | None = None, last: int | None = None):
+        return self._get(store).open_read(bucket, key, first, last)
+
+    async def write_object(
+        self, store: str, bucket: str, key: str, produce: Callable[[BinaryIO], None]
+    ) -> FileRecord:
+        return await asyncio.to_thread(self._get(store).write_from, bucket, key, produce)
 
 
 class S3Store:
@@ -329,3 +351,39 @@ class S3Store:
 
     def delete(self, bucket: str, key: str) -> None:
         self._client.delete_object(Bucket=bucket, Key=key)
+
+    def open_read(self, bucket: str, key: str, first: int | None, last: int | None):
+        extra = {'Range': f'bytes={first}-{last}'} if first is not None else {}
+        return self._client.get_object(Bucket=bucket, Key=key, **extra)['Body']
+
+    def write_from(self, bucket: str, key: str, produce: Callable[[BinaryIO], None]) -> FileRecord:
+        """Uploads (multipart, about 128 MiB of memory) what `produce` writes into a pipe."""
+        read_fd, write_fd = os.pipe()
+        errors: list[BaseException] = []
+
+        def writer() -> None:
+            with os.fdopen(write_fd, 'wb', buffering=_READ) as out:
+                try:
+                    produce(out)
+                except BaseException as err:  # reported to the uploading thread
+                    errors.append(err)
+
+        thread = threading.Thread(target=writer, name=f'write {key}', daemon=True)
+        thread.start()
+        reader = None
+        try:
+            with os.fdopen(read_fd, 'rb', buffering=_READ) as source:
+                reader = _HashingReader(source, None)
+                self._client.upload_fileobj(reader, bucket, key, Config=_COPY)
+        except BaseException:
+            # Closing the pipe above unblocks the writer; its own error, if any, is the cause.
+            thread.join()
+            if errors and not isinstance(errors[0], BrokenPipeError):
+                raise errors[0] from None
+            raise
+        thread.join()
+        if errors:
+            self.delete(bucket, key)
+            raise errors[0]
+        assert reader is not None
+        return FileRecord(reader.size, reader.digest.hexdigest())

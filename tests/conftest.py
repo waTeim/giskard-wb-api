@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -47,6 +48,7 @@ TEST_CONFIG: dict[str, Any] = {
         'allowed_config_locations': ['giskard-artifacts/configs'],
         'results_location': 'giskard-results/runs',
         'staging_locations': [{'location': 'giskard-staging', 'label': 'Staging (MinIO)'}],
+        'bundle_locations': ['giskard-results/bundles'],
     },
     'runs': {'gpus': {'H100': [1, 8], 'A10': [1]}, 'max_runtime_minutes': 600},
 }
@@ -152,6 +154,20 @@ class FakeStorage:
 
     async def delete_object(self, store: str, bucket: str, key: str) -> None:
         self.objects.pop(f'{store}:{bucket}/{key}', None)
+
+    def open_read(self, store: str, bucket: str, key: str, first: int | None = None, last: int | None = None):
+        body = self.objects[f'{store}:{bucket}/{key}']
+        data = body if isinstance(body, bytes) else body.encode()
+        return io.BytesIO(data if first is None else data[first : last + 1])
+
+    async def write_object(self, store: str, bucket: str, key: str, produce) -> FileRecord:
+        if self.fail_puts:
+            raise RuntimeError('storage down')
+        out = io.BytesIO()
+        await asyncio.to_thread(produce, out)
+        data = out.getvalue()
+        self.objects[f'{store}:{bucket}/{key}'] = data  # bytes: binary objects keep their bytes
+        return FileRecord(len(data), hashlib.sha256(data).hexdigest())
 
 
 class FakeSky:

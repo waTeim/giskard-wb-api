@@ -135,6 +135,9 @@ class Config:
     # Where runs may write outputs; the first is the default. `results` is that default.
     results_locations: tuple[StorageLocation, ...]
     presign_ttl_seconds: int
+    # Where the server stores model bundles (docs/model_bundles.md); the first is the
+    # default, used for automatic bundles. None disables bundles.
+    bundle_locations: tuple[StorageLocation, ...]
     # Where imports may be staged from (docs/imports.md); none disables imports.
     staging_locations: tuple[StorageLocation, ...]
     gpus: tuple[GpuOption, ...]
@@ -153,6 +156,12 @@ class Config:
         if id is None:
             return self.results
         return next((loc for loc in self.results_locations if loc.id == id), None)
+
+    def bundle_location(self, id: str | None) -> StorageLocation | None:
+        """The bundle location with this `id`, or the default (None if there are none)."""
+        if id is None:
+            return self.bundle_locations[0] if self.bundle_locations else None
+        return next((loc for loc in self.bundle_locations if loc.id == id), None)
 
     def store(self, name: str | None = None) -> StoreConfig:
         """The named store, or the default store."""
@@ -295,6 +304,9 @@ class _Storage(_Section):
     # place (see docs/imports.md). Imports are disabled without any.
     staging_locations: list[LocationEntry] = []
     presign_ttl_seconds: NonNegativeInt = 900
+    # Where the server stores model bundles (docs/model_bundles.md); the first is the
+    # default. Bundles are disabled without any.
+    bundle_locations: list[LocationEntry] = []
     default_store: StoreName | None = None
 
 
@@ -427,6 +439,7 @@ def parse_config(doc: Mapping[str, Any], base_dir: str | Path = '.') -> Config:
     raw_results = f.storage.results_location
     results = all_located('results_location', raw_results if isinstance(raw_results, list) else [raw_results])
     staging = all_located('staging_locations', f.storage.staging_locations)
+    bundles = all_located('bundle_locations', f.storage.bundle_locations)
     if problems:
         raise ValueError('Invalid configuration:\n' + '\n'.join(problems))
 
@@ -466,6 +479,7 @@ def parse_config(doc: Mapping[str, Any], base_dir: str | Path = '.') -> Config:
         allowed_config_locations=configs,
         results_locations=results,
         presign_ttl_seconds=f.storage.presign_ttl_seconds,
+        bundle_locations=bundles,
         staging_locations=staging,
         gpus=tuple(
             GpuOption(gpu, tuple(e), '') if isinstance(e, list) else GpuOption(gpu, tuple(e.counts), e.label or '')

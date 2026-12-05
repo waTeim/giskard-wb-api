@@ -7,7 +7,7 @@ the three file operations below. The same entrypoints also work with ordinary di
 
 ## Launch a run
 
-Install `dist/giskard_trainer-0.9.0-py3-none-any.whl` in the worker's training environment.
+Install `dist/giskard_trainer-0.9.1-py3-none-any.whl` in the worker's training environment.
 Pass the workspace settings on the command line and the training settings in the file named by `--config`.
 
 | Argument | Meaning |
@@ -123,11 +123,18 @@ The local publisher uses atomic hard-link creation within each destination direc
 After all data creates succeed, the publisher writes `outputs/dataset/trainer-artifacts.json`,
 then `outputs/provenance.json`, then `control/exit.json`. The exit record completes the
 publication. The provenance records ancestry, environment, cache hits and builds, conflicts,
-and lineage summaries for Workbench. Checkpoints are kept in full.
+and lineage summaries for Workbench. Each verified brancher summary supplies a
+`lineages[].verification` result of `pass` or `fail`, alongside the independent
+`taxonomyLineageStatus`. Strict reload failures publish the summary and fail the job.
+In the verification JSON, `taxonomy_lineage.artifact_export_epoch` is the last
+training epoch completed before export. The summary's `state_identity.selected_epoch`
+identifies the weights chosen for export. Checkpoints are kept in full.
 The trainer also writes `runs/<training name>/context_cache_usage.json` inside the dataset.
 New cache metadata records producer torch and numpy versions and device.
 
 ### Checkpoint, report and log archives
+
+To restore a published model on a reporting host with an existing cache, follow the [JEPA prototype report transfer and assembly guide](jepa_prototype_report_restore.md).
 
 Each lineage publishes a `window_0016-0020.tar`-style archive for each refresh window.
 Its endpoints are the first and last epochs contributed by this job, including a partial

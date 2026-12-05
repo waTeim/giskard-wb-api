@@ -168,6 +168,7 @@ authenticated caller can see and control every run. Each run records its creator
 | `GET` | `/api/runs/:id/checkpoints` | Resumable training checkpoints in a finished run's outputs ([run_extension.md](docs/run_extension.md)) |
 | `POST` | `/api/runs/:id/extend` | New draft that forks or continues a finished run's training. `201` |
 | `GET` | `/api/runs/:id/clade` | The clade of a finished incremental run: anchor, members, caches used ([incremental_workspaces.md](docs/incremental_workspaces.md)) |
+| `GET`, `POST` | `/api/runs/:id/bundles` | A run's model as one `.tar.gz`, built by the server into one of `storage.bundle_locations` (automatically for verified models) ([model_bundles.md](docs/model_bundles.md)) |
 | `GET` | `/api/options` | Configured GPUs, stores, source locations, results destinations, limits (for dropdowns) |
 | `GET` | `/api/browse?kind&location&path&limit&cursor` | One folder level of an approved source location |
 | `POST` | `/api/configs` | Save a config. `201` |
